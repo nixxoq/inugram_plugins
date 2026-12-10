@@ -4,7 +4,6 @@ import type { ArchiveFileItem, ArchiveTree } from '../../archive/tree.js'
 import {
   registerClick,
   registerDismiss,
-  registerKey,
   cleanupAllListeners,
 } from '../core/viewerListeners.js'
 import {
@@ -40,9 +39,14 @@ function getThemeColors(themeIdx: number) {
     textColor: isDark ? 0xfff0f0f5 : isLight ? 0xff222226 : 0xff3d3222,
     valueColor: isDark ? 0x88e0e0e0 : isLight ? 0x881a1a1a : 0x883d3222,
     dividerColor: isDark ? 0x18ffffff : isLight ? 0x12000000 : 0x183d3222,
-    inputBgColor: isDark ? 0x22ffffff : isLight ? 0x0c000000 : 0x223d3222,
-    btnPrimaryColor: 0xff2979ff,
   }
+}
+
+function copyWithToast(text: string, message: string): void {
+  try {
+    inu.clipboard?.write(text)
+    inu.ui?.toast(message)
+  } catch { }
 }
 
 export function showActionListDialog(
@@ -278,15 +282,8 @@ export function showFileInfoDialog(
   density: number,
   themeIndex: number
 ): void {
-  const copyToast = (text: string, msg: string) => {
-    try {
-      inu.clipboard?.write(text)
-      inu.ui?.toast(msg)
-    } catch { }
-  }
-
   const items: ActionDialogItem[] = [
-    { label: t('viewer.fileName'), value: info.fileName, action: () => copyToast(info.fileName, t('viewer.filenameCopied')) },
+    { label: t('viewer.fileName'), value: info.fileName, action: () => copyWithToast(info.fileName, t('viewer.filenameCopied')) },
     { label: t('viewer.format'), value: info.formatLabel, action: () => { } },
     { label: t('viewer.fileSize'), value: `${formatFileSize(info.fileSize)} (${info.fileSize.toLocaleString()} B)`, action: () => { } },
   ]
@@ -297,7 +294,7 @@ export function showFileInfoDialog(
   if (info.mimeType) {
     items.push({ label: t('viewer.mimeType'), value: info.mimeType, action: () => { } })
   }
-  items.push({ label: t('viewer.path'), value: info.filePath, action: () => copyToast(info.filePath, t('viewer.pathCopied')) })
+  items.push({ label: t('viewer.path'), value: info.filePath, action: () => copyWithToast(info.filePath, t('viewer.pathCopied')) })
 
   showActionListDialog(activity, t('viewer.fileProperties'), items, { themeIndex, density })
 }
@@ -321,324 +318,70 @@ export function showActiveContentWarningDialog(
   })
 }
 
-function getEditTextValue(et: JavaObject): string {
-  try {
-    const raw = et.call('getText')
-    return String(raw?.call?.('toString') ?? raw ?? '')
-  } catch {
-    return ''
-  }
-}
-
-interface InputDialogOptions {
-  title: string
-  message?: string
-  hint?: string
-  defaultValue?: string
-  inputType?: number
-  themeIndex?: number
-  density?: number
-  isClosed?: () => boolean
-  onConfirm: (value: string) => void
-  onCancel?: () => void
-}
-
-export function showInputDialog(activity: JavaObject, opts: InputDialogOptions): JavaObject | null {
-  if (opts.isClosed?.() || !activity || Boolean(activity.call('isFinishing'))) return null
-
-  let createdDialog: JavaObject | null = null
-
-  runOnUiThread(activity, () => {
-    if (opts.isClosed?.() || !activity || Boolean(activity.call('isFinishing'))) return
-
-    try {
-      const DialogCls = inu.jvm.cls('android.app.Dialog')
-      const LinearLayoutCls = inu.jvm.cls('android.widget.LinearLayout')
-      const LinearLayoutLayoutParamsCls = inu.jvm.cls('android.widget.LinearLayout$LayoutParams')
-      const FrameLayoutCls = inu.jvm.cls('android.widget.FrameLayout')
-      const FrameLayoutLayoutParamsCls = inu.jvm.cls('android.widget.FrameLayout$LayoutParams')
-      const TextViewCls = inu.jvm.cls('android.widget.TextView')
-      const EditTextCls = inu.jvm.cls('android.widget.EditText')
-      const ViewCls = inu.jvm.cls('android.view.View')
-      const GravityCls = inu.jvm.cls('android.view.Gravity')
-      const TypefaceCls = inu.jvm.cls('android.graphics.Typeface')
-      const ColorDrawableCls = inu.jvm.cls('android.graphics.drawable.ColorDrawable')
-
-      const density = opts.density || 1.0
-      const colors = getThemeColors(opts.themeIndex ?? 0)
-
-      const dm = (activity.call('getResources') as JavaObject).call('getDisplayMetrics') as JavaObject
-      const widthPixels = Number(dm.getField('widthPixels')) || 1080
-
-      const dialog = new DialogCls(activity, 0x01030006)
-      dialog.call('setCanceledOnTouchOutside', true)
-
-      const win = dialog.call('getWindow') as JavaObject
-      win.call('setBackgroundDrawable', new ColorDrawableCls(0))
-      try {
-        win.call('setWindowAnimations', Number(inu.jvm.cls('android.R$style').getStaticField('Animation_Dialog')))
-        win.call('setSoftInputMode', 5)
-      } catch { }
-
-      const card = new LinearLayoutCls(activity)
-      card.call('setOrientation', 1)
-      card.call('setBackground', createRoundedDrawable(colors.cardBgColor, 18, density))
-      card.call('setClickable', true)
-
-      const localListeners: number[] = []
-      const hideKeyboard = (v: JavaObject) => {
-        try {
-          const imm = activity.call('getSystemService', 'input_method') as JavaObject
-          imm.call('hideSoftInputFromWindow', v.call('getWindowToken'), 0)
-        } catch { }
-      }
-
-      let isDismissing = false
-      const dismiss = () => {
-        if (isDismissing) return
-        isDismissing = true
-        hideKeyboard(card)
-        try { dialog.call('dismiss') } catch { }
-      }
-
-      // Title Row
-      const titleRow = new LinearLayoutCls(activity)
-      titleRow.call('setOrientation', 0)
-      titleRow.call('setGravity', GravityCls.getStaticField('CENTER_VERTICAL'))
-
-      const titleTv = new TextViewCls(activity)
-      titleTv.call('setText', opts.title)
-      titleTv.call('setTextSize', 16.5)
-      titleTv.call('setTextColor', toColorInt(colors.titleColor))
-      titleTv.call('setTypeface', TypefaceCls.getStaticField('DEFAULT_BOLD'))
-      titleTv.call('setPadding', dp(20, density), dp(16, density), dp(8, density), dp(14, density))
-      titleRow.call('addView', titleTv, new LinearLayoutLayoutParamsCls(0, -2, 1.0))
-
-      const closeBtn = new TextViewCls(activity)
-      closeBtn.call('setText', '✕')
-      closeBtn.call('setTextSize', 15.0)
-      closeBtn.call('setTextColor', toColorInt(colors.valueColor))
-      closeBtn.call('setGravity', GravityCls.getStaticField('CENTER'))
-      closeBtn.call('setPadding', dp(16, density), dp(16, density), dp(20, density), dp(14, density))
-      localListeners.push(registerClick(closeBtn, () => {
-        opts.onCancel?.()
-        dismiss()
-      }))
-      titleRow.call('addView', closeBtn)
-      card.call('addView', titleRow)
-
-      const divider = new ViewCls(activity)
-      divider.call('setBackgroundColor', toColorInt(colors.dividerColor))
-      card.call('addView', divider, new LinearLayoutLayoutParamsCls(-1, Math.max(1, dp(1, density))))
-
-      if (opts.message) {
-        const msgTv = new TextViewCls(activity)
-        msgTv.call('setText', opts.message)
-        msgTv.call('setTextSize', 13.5)
-        msgTv.call('setTextColor', toColorInt(colors.valueColor))
-        msgTv.call('setPadding', dp(20, density), dp(14, density), dp(20, density), dp(10, density))
-        card.call('addView', msgTv)
-      }
-
-      const et = new EditTextCls(activity)
-      if (opts.inputType !== undefined) et.call('setInputType', opts.inputType)
-      et.call('setSingleLine', true)
-      et.call('setTextSize', 16.0)
-      et.call('setTextColor', toColorInt(colors.textColor))
-      et.call('setHintTextColor', toColorInt(colors.valueColor))
-      if (opts.hint) et.call('setHint', opts.hint)
-      if (opts.defaultValue) et.call('setText', opts.defaultValue)
-      et.call('setSelectAllOnFocus', true)
-      et.call('setGravity', opts.inputType === 2 ? GravityCls.getStaticField('CENTER') : GravityCls.getStaticField('LEFT'))
-      et.call('setBackground', createRoundedDrawable(colors.inputBgColor, 10, density))
-      et.call('setPadding', dp(14, density), dp(10, density), dp(14, density), dp(10, density))
-
-      const etLp = new LinearLayoutLayoutParamsCls(-1, -2)
-      etLp.call('setMargins', dp(20, density), dp(4, density), dp(20, density), dp(18, density))
-      card.call('addView', et, etLp)
-
-      const handleConfirm = () => {
-        opts.onConfirm(getEditTextValue(et))
-        dismiss()
-      }
-
-      localListeners.push(registerKey(dialog, (keyCode, event) => {
-        if (keyCode === 66 && Number(event.call('getAction')) === 1) {
-          handleConfirm()
-          return true
-        }
-        return false
-      }))
-
-      // Buttons
-      const btnRow = new LinearLayoutCls(activity)
-      btnRow.call('setOrientation', 0)
-      btnRow.call('setGravity', GravityCls.getStaticField('RIGHT') | GravityCls.getStaticField('CENTER_VERTICAL'))
-      const btnRowLp = new LinearLayoutLayoutParamsCls(-1, -2)
-      btnRowLp.call('setMargins', dp(20, density), 0, dp(20, density), dp(16, density))
-
-      const cancelBtn = new TextViewCls(activity)
-      cancelBtn.call('setText', t('common.cancel'))
-      cancelBtn.call('setTextSize', 14.5)
-      cancelBtn.call('setTextColor', toColorInt(colors.valueColor))
-      cancelBtn.call('setPadding', dp(14, density), dp(8, density), dp(14, density), dp(8, density))
-      localListeners.push(registerClick(cancelBtn, () => {
-        opts.onCancel?.()
-        dismiss()
-      }))
-      btnRow.call('addView', cancelBtn)
-
-      const okBtn = new TextViewCls(activity)
-      okBtn.call('setText', t('common.ok'))
-      okBtn.call('setTextSize', 14.5)
-      okBtn.call('setTypeface', TypefaceCls.getStaticField('DEFAULT_BOLD'))
-      okBtn.call('setTextColor', toColorInt(0xffffffff))
-      okBtn.call('setBackground', createRoundedDrawable(colors.btnPrimaryColor, 8, density))
-      okBtn.call('setPadding', dp(18, density), dp(8, density), dp(18, density), dp(8, density))
-
-      const okLp = new LinearLayoutLayoutParamsCls(-2, -2)
-      okLp.call('setMargins', dp(8, density), 0, 0, 0)
-      localListeners.push(registerClick(okBtn, handleConfirm))
-      btnRow.call('addView', okBtn, okLp)
-
-      card.call('addView', btnRow, btnRowLp)
-
-      const container = new FrameLayoutCls(activity)
-      localListeners.push(registerClick(container, () => {
-        opts.onCancel?.()
-        dismiss()
-      }))
-
-      const cardWidth = Math.min(widthPixels - dp(48, density), dp(320, density))
-      container.call('addView', card, new FrameLayoutLayoutParamsCls(cardWidth, -2, GravityCls.getStaticField('CENTER')))
-
-      dialog.call('setContentView', container)
-      localListeners.push(registerDismiss(dialog, () => {
-        hideKeyboard(et)
-        cleanupAllListeners(localListeners)
-      }))
-
-      createdDialog = dialog
-      dialog.call('show')
-      try {
-        et.call('requestFocus')
-        et.call('selectAll')
-      } catch { }
-    } catch (err) {
-      console.error('[DocViewer] showInputDialog error:', err)
-    }
-  }, opts.isClosed)
-
-  return createdDialog
-}
-
 export function showJumpToPageDialog(
-  activity: JavaObject,
+  _activity: JavaObject,
   totalPages: number,
   currentPage: number,
   onPageSelected: (pageIndex: number) => void,
-  options?: { themeIndex?: number; density?: number; isClosed?: () => boolean }
-): JavaObject | null {
-  return showInputDialog(activity, {
+  options?: { isClosed?: () => boolean }
+): void {
+  inu.ui.prompt({
     title: t('viewer.goToPage'),
-    message: t('viewer.enterPageNumber', { total: totalPages }),
-    hint: `1–${totalPages}`,
-    defaultValue: String(currentPage + 1),
-    inputType: 2, // numeric
-    themeIndex: options?.themeIndex,
-    density: options?.density,
-    isClosed: options?.isClosed,
-    onConfirm: (raw) => {
-      const num = parseInt(raw.trim(), 10)
-      if (!Number.isFinite(num) || num < 1 || num > totalPages) {
-        inu.ui?.toast(t('viewer.invalidPageNumber'))
-        return
-      }
-      onPageSelected(num - 1)
-    },
-  })
+    hint: t('viewer.enterPageNumber', { total: totalPages }),
+    value: String(currentPage + 1),
+    selectAll: true,
+  }).then((raw) => {
+    if (options?.isClosed?.() || raw === null) return
+    const num = parseInt(raw.trim(), 10)
+    if (!Number.isFinite(num) || num < 1 || num > totalPages) {
+      inu.ui.toast(t('viewer.invalidPageNumber'))
+      return
+    }
+    onPageSelected(num - 1)
+  }).catch(() => { })
 }
 
 export function showJsPromptDialog(
-  activity: JavaObject,
+  _activity: JavaObject,
   message: string,
   defaultValue: string,
   onInput: (value: string | null) => void,
-  options?: { themeIndex?: number; density?: number; isClosed?: () => boolean }
-): JavaObject | null {
-  let settled = false
-  return showInputDialog(activity, {
+  options?: { isClosed?: () => boolean }
+): void {
+  inu.ui.prompt({
     title: t('security.jsPromptTitle'),
-    message,
-    defaultValue,
-    themeIndex: options?.themeIndex,
-    density: options?.density,
-    isClosed: options?.isClosed,
-    onConfirm: (val) => {
-      if (!settled) {
-        settled = true
-        onInput(val)
-      }
-    },
-    onCancel: () => {
-      if (!settled) {
-        settled = true
-        onInput(null)
-      }
-    },
-  })
+    hint: message,
+    value: defaultValue,
+    selectAll: true,
+  }).then((val) => {
+    if (options?.isClosed?.()) return onInput(null)
+    onInput(val)
+  }).catch(() => onInput(null))
 }
 
 export function showJsAlertDialog(
-  activity: JavaObject,
+  _activity: JavaObject,
   message: string,
-  onConfirm: () => void,
-  options?: { themeIndex?: number; density?: number; isClosed?: () => boolean }
-): JavaObject | null {
-  return showActionListDialog(activity, t('security.jsAlertTitle'), [{ label: t('common.ok'), action: onConfirm }], {
-    themeIndex: options?.themeIndex,
-    density: options?.density,
+  onConfirm: () => void
+): void {
+  inu.ui.dialog({
+    title: t('security.jsAlertTitle'),
     message,
-    onCancel: onConfirm,
-    isClosed: options?.isClosed,
-  })
+    positive: t('common.ok'),
+  }).then(() => onConfirm()).catch(() => onConfirm())
 }
 
 export function showJsConfirmDialog(
-  activity: JavaObject,
+  _activity: JavaObject,
   message: string,
-  onDecision: (confirmed: boolean) => void,
-  options?: { themeIndex?: number; density?: number; isClosed?: () => boolean }
-): JavaObject | null {
-  return showActionListDialog(
-    activity,
-    t('security.jsConfirmTitle'),
-    [
-      { label: t('common.ok'), action: () => onDecision(true) },
-      { label: t('common.cancel'), action: () => onDecision(false) },
-    ],
-    {
-      themeIndex: options?.themeIndex,
-      density: options?.density,
-      message,
-      onCancel: () => onDecision(false),
-      isClosed: options?.isClosed,
-    }
-  )
-}
-
-export async function promptJumpToPage(totalPages: number): Promise<number | null> {
-  const input = await inu.ui?.prompt({
-    title: t('viewer.goToPage'),
-    hint: t('viewer.enterPageNumber', { total: totalPages }),
-  })
-  if (!input) return null
-  const num = parseInt(input.trim(), 10)
-  if (!Number.isFinite(num) || num < 1 || num > totalPages) {
-    inu.ui?.toast(t('viewer.invalidPageNumber'))
-    return null
-  }
-  return num - 1
+  onDecision: (confirmed: boolean) => void
+): void {
+  inu.ui.dialog({
+    title: t('security.jsConfirmTitle'),
+    message,
+    positive: t('common.ok'),
+    negative: t('common.cancel'),
+  }).then((res) => onDecision(res === 'positive')).catch(() => onDecision(false))
 }
 
 export async function promptArchivePassword(): Promise<string | null> {
@@ -657,24 +400,21 @@ export function showArchiveEntryInfoDialog(
 ): void {
   const entry = fileItem.entry
   const ratio = entry.size > 0 ? Math.round((1 - entry.compressedSize / entry.size) * 100) : 0
-  const methodStr = entry.method === 8 ? t('archive.methodDeflate') : entry.method === 0 ? t('archive.methodStored') : t('archive.methodOther', { method: entry.method })
-
-  const copyToast = (text: string, msg: string) => {
-    try {
-      inu.clipboard?.write(text)
-      inu.ui?.toast(msg)
-    } catch { }
-  }
+  const methodStr = entry.method === 8
+    ? t('archive.methodDeflate')
+    : entry.method === 0
+      ? t('archive.methodStored')
+      : t('archive.methodOther', { method: entry.method })
 
   const items: ActionDialogItem[] = [
-    { label: t('viewer.fileName'), value: fileItem.basename, action: () => copyToast(fileItem.basename, t('viewer.filenameCopied')) },
+    { label: t('viewer.fileName'), value: fileItem.basename, action: () => copyWithToast(fileItem.basename, t('viewer.filenameCopied')) },
     { label: t('archive.originalSize'), value: `${formatFileSize(entry.size)} (${entry.size.toLocaleString()} B)`, action: () => { } },
     { label: t('archive.compressedSize'), value: `${formatFileSize(entry.compressedSize)} (${entry.compressedSize.toLocaleString()} B)`, action: () => { } },
     { label: t('archive.ratio'), value: `-${ratio}%`, action: () => { } },
     { label: t('archive.compressionMethod'), value: methodStr, action: () => { } },
     { label: t('archive.encryption'), value: entry.isEncrypted ? t('common.yes') : t('common.no'), action: () => { } },
     { label: t('archive.modifiedDate'), value: entry.mtimeStr, action: () => { } },
-    { label: t('viewer.path'), value: entry.rawPath, action: () => copyToast(entry.rawPath, t('viewer.pathCopied')) },
+    { label: t('viewer.path'), value: entry.rawPath, action: () => copyWithToast(entry.rawPath, t('viewer.pathCopied')) },
   ]
 
   showActionListDialog(activity, t('archive.entryProperties'), items, { themeIndex, density })
@@ -690,10 +430,12 @@ export function showArchiveInfoDialog(
   density: number,
   themeIndex: number
 ): void {
-  const totalRatio = archiveTree.totalUncompressedSize > 0 ? Math.round((1 - fileSize / archiveTree.totalUncompressedSize) * 100) : 0
+  const totalRatio = archiveTree.totalUncompressedSize > 0
+    ? Math.round((1 - fileSize / archiveTree.totalUncompressedSize) * 100)
+    : 0
 
   const items: ActionDialogItem[] = [
-    { label: t('viewer.fileName'), value: fileName, action: () => { inu.clipboard?.write(fileName); inu.ui?.toast(t('viewer.filenameCopied')) } },
+    { label: t('viewer.fileName'), value: fileName, action: () => copyWithToast(fileName, t('viewer.filenameCopied')) },
     { label: t('viewer.format'), value: formatLabel, action: () => { } },
     { label: t('archive.totalFiles'), value: archiveTree.totalFilesCount.toLocaleString(), action: () => { } },
     { label: t('archive.totalFolders'), value: archiveTree.totalFoldersCount.toLocaleString(), action: () => { } },
@@ -704,7 +446,7 @@ export function showArchiveInfoDialog(
   if (archiveTree.detectedEncoding) {
     items.push({ label: t('archive.detectedEncoding'), value: archiveTree.detectedEncoding, action: () => { } })
   }
-  items.push({ label: t('viewer.path'), value: filePath, action: () => { inu.clipboard?.write(filePath); inu.ui?.toast(t('viewer.pathCopied')) } })
+  items.push({ label: t('viewer.path'), value: filePath, action: () => copyWithToast(filePath, t('viewer.pathCopied')) })
 
   showActionListDialog(activity, t('archive.infoTitle'), items, { themeIndex, density })
 }

@@ -144,11 +144,6 @@ export class WebViewController {
             if (done) return
             done = true
             try { result.call('confirm') } catch { }
-          },
-          {
-            themeIndex: this.options.themeIndex?.(),
-            density: this.options.density?.(),
-            isClosed: this.isClosed,
           }
         )
       },
@@ -168,11 +163,6 @@ export class WebViewController {
               if (confirmed) result.call('confirm')
               else result.call('cancel')
             } catch { }
-          },
-          {
-            themeIndex: this.options.themeIndex?.(),
-            density: this.options.density?.(),
-            isClosed: this.isClosed,
           }
         )
       },
@@ -194,11 +184,7 @@ export class WebViewController {
               else result.call('cancel')
             } catch { }
           },
-          {
-            themeIndex: this.options.themeIndex?.(),
-            density: this.options.density?.(),
-            isClosed: this.isClosed,
-          }
+          { isClosed: this.isClosed }
         )
       },
     })

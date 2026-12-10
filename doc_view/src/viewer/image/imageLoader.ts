@@ -38,7 +38,7 @@ function getExifRotation(filePath: string): { degrees: number; flipHorizontal: b
   }
 }
 
-export function loadImageBitmapSync(
+function loadImageBitmapSync(
   filePath: string,
   maxTargetW = 2048,
   maxTargetH = 2048,

@@ -1,8 +1,8 @@
-import { XMLParser } from 'fast-xml-parser'
+import { createXmlParser } from '../utils/xml.js'
 import type { PaginatedDoc } from '../types.js'
 import { paginate } from '../viewer/text/textReader.js'
 import { fmtRows, joinBlocks, trimRows } from '../utils/tableFormatter.js'
-import { readZipEntryText, readZipEntryBase64 } from '../archive/zip/helper.js'
+import { openZipFile, closeZipFile, readZipEntryText, readZipEntryBase64 } from '../archive/zip/helper.js'
 import { escapeHtml } from '../utils/html.js'
 import { renderOfficeHtmlShell } from './render.js'
 import { t } from '../i18n/index.js'
@@ -10,12 +10,7 @@ import { t } from '../i18n/index.js'
 const MAX_ROWS = 500
 const MAX_COLS = 40
 
-const xmlParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  removeNSPrefix: true,
-  trimValues: false,
-})
+const xmlParser = createXmlParser()
 
 interface OdfStyle {
   bold?: boolean
@@ -78,19 +73,23 @@ function parseOdfStyles(xml: string | null): Map<string, OdfStyle> {
 }
 
 export function buildOdfHtml(filePath: string, theme: { bg: string; fg: string; alt: string }): string {
-  const contentXml = readZipEntryText(filePath, 'content.xml')
-  if (!contentXml) throw new Error(t('office.odfContentNotFound'))
+  const zip = openZipFile(filePath)
+  const src = zip || filePath
+  try {
+    const contentXml = readZipEntryText(src, 'content.xml')
+    if (!contentXml) throw new Error(t('office.odfContentNotFound'))
 
-  const stylesMap = parseOdfStyles(readZipEntryText(filePath, 'styles.xml'))
-  const contentStyles = parseOdfStyles(contentXml)
-  for (const [k, v] of contentStyles.entries()) {
-    stylesMap.set(k, { ...(stylesMap.get(k) || {}), ...v })
-  }
+    const stylesMap = parseOdfStyles(readZipEntryText(src, 'styles.xml'))
+    const contentStyles = parseOdfStyles(contentXml)
+    for (const [k, v] of contentStyles.entries()) {
+      stylesMap.set(k, { ...(stylesMap.get(k) || {}), ...v })
+    }
 
-  const body = xmlParser.parse(contentXml)?.['document-content']?.body || xmlParser.parse(contentXml)?.body
-  if (!body) return `<div>${t('office.emptyDoc')}</div>`
+    const parsedContent = xmlParser.parse(contentXml)
+    const body = parsedContent?.['document-content']?.body || parsedContent?.body
+    if (!body) return `<div>${t('office.emptyDoc')}</div>`
 
-  const htmlChunks: string[] = []
+    const htmlChunks: string[] = []
 
   function renderInline(node: any): string {
     if (!node) return ''
@@ -139,7 +138,7 @@ export function buildOdfHtml(filePath: string, theme: { bg: string; fg: string; 
           const href = (f.image || f)?.['@_href']
           if (href && !href.startsWith('http')) {
             const cleanPath = href.replace(/^\//, '')
-            const b64 = readZipEntryBase64(filePath, cleanPath)
+            const b64 = readZipEntryBase64(src, cleanPath)
             if (b64) parts.push(`<img src="data:image/png;base64,${b64}" style="max-width:100%;height:auto;margin:6px 0;" alt="Image" />`)
           }
         }
@@ -240,12 +239,15 @@ table.odf-table td, table.odf-table th { border: 1px solid ${theme.alt}; padding
 .odf-table-wrap { overflow-x: auto; margin: 8pt 0; }
 `
 
-  return renderOfficeHtmlShell({
-    bodyHtml: htmlChunks.join('\n'),
-    theme,
-    containerClass: 'odf-container',
-    extraCss,
-  })
+    return renderOfficeHtmlShell({
+      bodyHtml: htmlChunks.join('\n'),
+      theme,
+      containerClass: 'odf-container',
+      extraCss,
+    })
+  } finally {
+    closeZipFile(zip)
+  }
 }
 
 function odfInline(node: any): string {

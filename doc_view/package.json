@@ -13,7 +13,8 @@
     "publish:tg": "node ../scripts/publish-telegram.mjs"
   },
   "dependencies": {
-    "fast-xml-parser": "5.11.2"
+    "fast-xml-parser": "5.11.2",
+    "marked": "^18.4.1"
   },
   "devDependencies": {
     "@inugram/cli": "^49.0.0",
@@ -22,4 +23,3 @@
     "typescript": "5.7.3"
   }
 }
-
