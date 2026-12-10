@@ -1,4 +1,6 @@
 import { sanitizeHtml } from '../../web/sanitizer.js'
+import { t } from '../../i18n/index.js'
+import { openUrlSafely } from '../../settings.js'
 import {
   showJsAlertDialog,
   showJsConfirmDialog,
@@ -10,7 +12,11 @@ export interface WebViewControllerOptions {
   density?: () => number
 }
 
-let nextChromeClientId = 1
+const LOCAL_ORIGIN = 'https://docview.local/'
+const LOCAL_MEDIA_PREFIX = 'https://docview.local/m/'
+const SAFE_EXTERNAL_URL = /^(https?:\/\/|mailto:|tg:\/\/)/i
+
+let nextClientId = 1
 const chromeCallbacks = new Map<
   number,
   {
@@ -19,8 +25,10 @@ const chromeCallbacks = new Map<
     onPrompt: (message: string, defaultValue: string, result: JavaObject) => void
   }
 >()
+const webClientCallbacks = new Map<number, { isClosed: () => boolean }>()
 
 let webChromeClientClass: DefinedClass | null = null
+let webViewClientClass: DefinedClass | null = null
 
 function getWebChromeClientClass(): DefinedClass {
   if (!webChromeClientClass) {
@@ -85,11 +93,90 @@ function getWebChromeClientClass(): DefinedClass {
   return webChromeClientClass
 }
 
+function getWebViewClientClass(): DefinedClass {
+  if (!webViewClientClass) {
+    const FileCls = inu.jvm.cls('java.io.File')
+    const FileInputStreamCls = inu.jvm.cls('java.io.FileInputStream')
+    const WebResourceResponseCls = inu.jvm.cls('android.webkit.WebResourceResponse')
+    const ByteArrayInputStreamCls = inu.jvm.cls('java.io.ByteArrayInputStream')
+    const ByteCls = inu.jvm.cls('java.lang.Byte')
+    const ArrayCls = inu.jvm.cls('java.lang.reflect.Array')
+    const emptyBytes = ArrayCls.callStatic('newInstance', ByteCls.getStaticField('TYPE'), 0)
+
+    webViewClientClass = inu.jvm.defineClass({
+      superclass: inu.jvm.cls('android.webkit.WebViewClient'),
+      fields: {
+        id: 'int',
+        mediaDir: 'java.lang.String',
+      },
+      methods: {
+        shouldInterceptRequest: {
+          params: ['android.webkit.WebView', 'android.webkit.WebResourceRequest'],
+          returns: 'android.webkit.WebResourceResponse',
+          body: inu.jvm.routine(function (_view: any, request: any) {
+            try {
+              const dir: any = (this as any).mediaDir
+              if (dir !== null && request !== null) {
+                const url = request.getUrl().toString()
+                if (url.startsWith(LOCAL_MEDIA_PREFIX)) {
+                  const name = url.substring(LOCAL_MEDIA_PREFIX.length)
+                  if (name.length() > 0 && !name.contains('/') && !name.contains('\\') && !name.contains('..')) {
+                    const file = new (FileCls as any)(dir, name)
+                    if (file.exists() && file.isFile()) {
+                      const lower = name.toLowerCase()
+                      let mime = 'image/png'
+                      if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) mime = 'image/jpeg'
+                      else if (lower.endsWith('.webp')) mime = 'image/webp'
+                      else if (lower.endsWith('.gif')) mime = 'image/gif'
+                      else if (lower.endsWith('.svg')) mime = 'image/svg+xml'
+                      return new (WebResourceResponseCls as any)(mime, null, new (FileInputStreamCls as any)(file))
+                    }
+                  }
+                }
+              }
+            } catch { }
+            return new (WebResourceResponseCls as any)('text/plain', 'utf-8', new (ByteArrayInputStreamCls as any)(emptyBytes))
+          }),
+        },
+        shouldOverrideUrlLoading: {
+          params: ['android.webkit.WebView', 'android.webkit.WebResourceRequest'],
+          returns: 'boolean',
+          body: (self, _view, request) => {
+            try {
+              const url = String((request as JavaObject)?.call('getUrl')?.call('toString') || '')
+              if (!url || url === 'about:blank' || url.startsWith(LOCAL_ORIGIN)) return false
+
+              const cb = webClientCallbacks.get(Number(self.getField('id')))
+              if (cb?.isClosed()) return true
+
+              if (SAFE_EXTERNAL_URL.test(url)) {
+                inu.ui.dialog({
+                  title: t('security.externalLinkTitle'),
+                  message: t('security.externalLinkMessage', { url }),
+                  positive: t('common.open'),
+                  negative: t('common.cancel'),
+                }).then((res) => {
+                  if (res === 'positive') openUrlSafely(url)
+                }).catch(() => { })
+              }
+            } catch (err) {
+              console.error('[DocViewer] shouldOverrideUrlLoading error:', err)
+            }
+            return true
+          },
+        },
+      },
+    })
+  }
+  return webViewClientClass
+}
+
 export class WebViewController {
   private activity: JavaObject
   private isClosed: () => boolean
   private options: WebViewControllerOptions
-  private chromeClientId: number | null = null
+  private clientId: number | null = null
+  private webViewClient: JavaObject | null = null
 
   public webView: JavaObject | null = null
   public rawDocumentHtml: string | null = null
@@ -125,11 +212,11 @@ export class WebViewController {
       s.call('setDisplayZoomControls', false)
     } catch { }
 
-    const chromeClient = new (getWebChromeClientClass())()
-    const id = nextChromeClientId++
-    chromeClient.setField('id', id)
-    this.chromeClientId = id
+    const id = nextClientId++
+    this.clientId = id
 
+    const chromeClient = new (getWebChromeClientClass())()
+    chromeClient.setField('id', id)
     chromeCallbacks.set(id, {
       onAlert: (message, result) => {
         if (this.isClosed()) {
@@ -137,15 +224,11 @@ export class WebViewController {
           return
         }
         let done = false
-        showJsAlertDialog(
-          this.activity,
-          message,
-          () => {
-            if (done) return
-            done = true
-            try { result.call('confirm') } catch { }
-          }
-        )
+        showJsAlertDialog(this.activity, message, () => {
+          if (done) return
+          done = true
+          try { result.call('confirm') } catch { }
+        })
       },
       onConfirm: (message, result) => {
         if (this.isClosed()) {
@@ -153,18 +236,14 @@ export class WebViewController {
           return
         }
         let done = false
-        showJsConfirmDialog(
-          this.activity,
-          message,
-          (confirmed) => {
-            if (done) return
-            done = true
-            try {
-              if (confirmed) result.call('confirm')
-              else result.call('cancel')
-            } catch { }
-          }
-        )
+        showJsConfirmDialog(this.activity, message, (confirmed) => {
+          if (done) return
+          done = true
+          try {
+            if (confirmed) result.call('confirm')
+            else result.call('cancel')
+          } catch { }
+        })
       },
       onPrompt: (message, defaultValue, result) => {
         if (this.isClosed()) {
@@ -188,12 +267,19 @@ export class WebViewController {
         )
       },
     })
-
     wv.call('setWebChromeClient', chromeClient)
+
+    const wvClient = new (getWebViewClientClass())()
+    wvClient.setField('id', id)
+    wvClient.setField('mediaDir', null)
+    this.webViewClient = wvClient
+    webClientCallbacks.set(id, { isClosed: this.isClosed })
+    wv.call('setWebViewClient', wvClient)
+
     return wv
   }
 
-  public loadHtml(html: string, enableJs: boolean): void {
+  public loadHtml(html: string, enableJs: boolean, options?: { mediaDir?: string | null }): void {
     if (this.isClosed() || !this.webView) return
 
     try {
@@ -204,13 +290,16 @@ export class WebViewController {
         safeHtml = safeHtml.slice(0, MAX_BRIDGE_STRING_BYTES - 200) + '</div></body></html>'
       }
 
+      const mediaDir = options?.mediaDir ?? null
+      this.webViewClient?.setField('mediaDir', mediaDir)
+
       const s = this.webView.call('getSettings') as JavaObject
       s.call('setJavaScriptEnabled', enableJs)
       try {
         s.call('setJavaScriptCanOpenWindowsAutomatically', enableJs)
         s.call('setDomStorageEnabled', true)
       } catch { }
-      s.call('setBlockNetworkLoads', true)
+      s.call('setBlockNetworkLoads', !mediaDir)
       s.call('setAllowFileAccess', false)
       s.call('setAllowContentAccess', false)
       try {
@@ -221,7 +310,7 @@ export class WebViewController {
       } catch { }
 
       this.isJsAllowed = enableJs
-      this.webView.call('loadDataWithBaseURL', null, safeHtml, 'text/html', 'utf-8', null)
+      this.webView.call('loadDataWithBaseURL', mediaDir ? LOCAL_ORIGIN : null, safeHtml, 'text/html', 'utf-8', null)
     } catch (err) {
       console.error('[DocViewer] loadHtml error:', err)
       throw err
@@ -250,14 +339,20 @@ export class WebViewController {
   }
 
   public dispose(): void {
-    if (this.chromeClientId !== null) {
-      chromeCallbacks.delete(this.chromeClientId)
-      this.chromeClientId = null
+    if (this.clientId !== null) {
+      chromeCallbacks.delete(this.clientId)
+      webClientCallbacks.delete(this.clientId)
+      this.clientId = null
+    }
+    if (this.webViewClient) {
+      try { this.webViewClient.setField('mediaDir', null) } catch { }
+      this.webViewClient = null
     }
     if (this.webView) {
       try {
         this.webView.call('stopLoading')
         this.webView.call('setWebChromeClient', null)
+        this.webView.call('setWebViewClient', null)
         this.webView.call('loadUrl', 'about:blank')
         this.webView.call('destroy')
       } catch { }

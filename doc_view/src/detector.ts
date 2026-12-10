@@ -42,7 +42,7 @@ const FORMAT_TO_CATEGORY: Record<DocumentFormat, FormatCategory> = {
 
 const FORMAT_TO_KIND: Record<DocumentFormat, ViewerKind> = {
   pdf: 'pdf', image: 'image', comic: 'image', web: 'web', csv: 'web', json: 'text',
-  ipynb: 'text', doc: 'web', docx: 'web', xlsx: 'web', pptx: 'text', odf: 'web',
+  ipynb: 'text', doc: 'web', docx: 'web', xlsx: 'web', pptx: 'web', odf: 'web',
   rtf: 'web', eml: 'text', epub: 'text', fb2: 'text', archive: 'text', text: 'text',
 }
 

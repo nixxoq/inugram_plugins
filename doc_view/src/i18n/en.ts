@@ -1,6 +1,7 @@
 export const enDict = {
   common: {
     ok: 'OK',
+    open: 'Open',
     cancel: 'Cancel',
     close: 'Close',
     copied: 'Copied',
@@ -93,6 +94,8 @@ export const enDict = {
     jsAlertTitle: 'JavaScript Alert',
     jsConfirmTitle: 'JavaScript Confirm',
     jsPromptTitle: 'JavaScript Prompt',
+    externalLinkTitle: 'Open external link?',
+    externalLinkMessage: 'You are about to open an external URL:\n\n{url}',
   },
   spreadsheet: {
     empty: '(empty spreadsheet)',
@@ -107,6 +110,7 @@ export const enDict = {
     emptyPresentation: '(Presentation is empty)',
     noText: '(No text)',
     slideHeader: '── Slide {index} ──',
+    slideLabel: 'Slide {index} / {total}',
     docxNotFound: 'Could not find word/document.xml in DOCX archive',
     odfContentNotFound: 'Could not find content.xml in ODF archive',
   },
