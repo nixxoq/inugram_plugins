@@ -1,7 +1,7 @@
 import { createXmlParser, asArray } from '../utils/xml.js'
 import type { PaginatedDoc } from '../types.js'
 import { openZipFile, closeZipFile, readZipEntryText } from '../archive/zip/helper.js'
-import { escapeHtml, sanitizeSafeUrl } from '../utils/html.js'
+import { escapeHtml, linkifyText, sanitizeSafeUrl } from '../utils/html.js'
 import { adaptColorForTheme, applyColorTransforms, parseThemeColorScheme } from './colorUtils.js'
 import { extractZipMediaToUrl } from './mediaCache.js'
 import { renderOfficeHtmlShell } from './render.js'
@@ -479,7 +479,7 @@ export class DocxHtmlConverter {
     return `<${tag} class="docx-p"${styleAttr}>${listPrefix}${runsHtml}</${tag}>`
   }
 
-  private renderInlineChildren(children: OrderedNode[], baseRunStyle: RunStyle): string {
+  private renderInlineChildren(children: OrderedNode[], baseRunStyle: RunStyle, inLink = false): string {
     const parts: string[] = []
     for (const child of children) {
       const tag = getTagName(child)
@@ -487,24 +487,24 @@ export class DocxHtmlConverter {
       const sub: OrderedNode[] = Array.isArray(child[tag]) ? child[tag] : []
 
       if (tag === 'r') {
-        parts.push(this.renderSingleRun(sub, baseRunStyle))
+        parts.push(this.renderSingleRun(sub, baseRunStyle, inLink))
       } else if (tag === 'hyperlink') {
         const rId = child[':@']?.['@_id']
         const rel = rId ? this.rels.get(rId) : null
         const url = rel ? sanitizeSafeUrl(rel.target) : '#'
-        const inner = this.renderInlineChildren(sub, baseRunStyle)
+        const inner = this.renderInlineChildren(sub, baseRunStyle, url !== '#' || inLink)
         if (url === '#') parts.push(inner)
         else parts.push(`<a href="${url}" class="docx-link" target="_blank">${inner}</a>`)
       } else if (tag === 'drawing' || tag === 'pict') {
         parts.push(this.renderDrawing(sub))
       } else if (tag === 'ins' || tag === 'smartTag' || tag === 'sdt' || tag === 'sdtContent') {
-        parts.push(this.renderInlineChildren(sub, baseRunStyle))
+        parts.push(this.renderInlineChildren(sub, baseRunStyle, inLink))
       }
     }
     return parts.join('')
   }
 
-  private renderSingleRun(children: OrderedNode[], baseRunStyle: RunStyle): string {
+  private renderSingleRun(children: OrderedNode[], baseRunStyle: RunStyle, inLink = false): string {
     const rPrNode = findChild(children, 'rPr')
     const rPr = rPrNode ? orderedToPlainObject(rPrNode) : undefined
     const effective: RunStyle = { ...baseRunStyle, ...parseRunProperties(rPr, this.themeColors) }
@@ -517,7 +517,10 @@ export class DocxHtmlConverter {
 
       if (tag === 't') {
         for (const tNode of sub) {
-          if ('#text' in tNode) pieces.push(escapeHtml(String(tNode['#text'])))
+          if ('#text' in tNode) {
+            const raw = String(tNode['#text'])
+            pieces.push(inLink ? escapeHtml(raw) : linkifyText(raw, 'docx-link', true))
+          }
         }
       } else if (tag === 'tab') {
         pieces.push('<span class="docx-tab">&emsp;</span>')

@@ -2,8 +2,8 @@ import { createXmlParser, asArray, extractXmlText } from '../utils/xml.js'
 import type { PaginatedDoc } from '../types.js'
 import { naturalSort } from '../utils/tableFormatter.js'
 import { listZipEntries, openZipFile, closeZipFile, readZipEntryText } from '../archive/zip/helper.js'
-import { escapeHtml, sanitizeSafeUrl } from '../utils/html.js'
-import { applyColorTransforms, parseThemeColorScheme } from './colorUtils.js'
+import { escapeHtml, linkifyText, sanitizeSafeUrl } from '../utils/html.js'
+import { applyColorTransforms, parseThemeColorScheme, relativeLuminance } from './colorUtils.js'
 import { extractZipMediaToUrl } from './mediaCache.js'
 import { t } from '../i18n/index.js'
 
@@ -228,7 +228,7 @@ function parseXfrm(spPr: any): { x: number; y: number; cx: number; cy: number; r
   }
 }
 
-function renderTextBody(txBodyNode: OrderedNode, ctx: PptxContext, rels: SlideRelMap): string {
+function renderTextBody(txBodyNode: OrderedNode, ctx: PptxContext, rels: SlideRelMap, inLink = false): string {
   const children: OrderedNode[] = asArray(txBodyNode.txBody)
   const bodyPrNode = findChild(children, 'bodyPr')
   const bodyPr = bodyPrNode ? orderedToPlain(bodyPrNode) || {} : {}
@@ -301,10 +301,13 @@ function renderTextBody(txBodyNode: OrderedNode, ctx: PptxContext, rels: SlideRe
         if (strike) css.push('text-decoration:line-through')
         if (font) css.push(`font-family:'${escapeHtml(String(font))}',Calibri,Arial,sans-serif`)
 
-        let span = `<span style="${css.join(';')}">${escapeHtml(rawText)}</span>`
-        const href = resolveHref(rPr.hlinkClick?.['@_id'], rels)
-        if (href) span = `<a href="${href}" class="pptx-link">${span}</a>`
-        runsHtml.push(span)
+        const href = !inLink ? resolveHref(rPr.hlinkClick?.['@_id'], rels) : null
+        const inner = href
+          ? `<a href="${href}" class="pptx-link">${escapeHtml(rawText)}</a>`
+          : inLink
+            ? escapeHtml(rawText)
+            : linkifyText(rawText, 'pptx-link')
+        runsHtml.push(`<span style="${css.join(';')}">${inner}</span>`)
       }
     }
 
@@ -396,7 +399,7 @@ function renderShape(spNode: OrderedNode, ctx: PptxContext, rels: SlideRelMap, o
   }
 
   const txBodyNode = findChild(children, 'txBody')
-  const inner = txBodyNode ? renderTextBody(txBodyNode, ctx, rels) : ''
+  const inner = txBodyNode ? renderTextBody(txBodyNode, ctx, rels, Boolean(shapeHref)) : ''
   if (!bgColor && !inner && !spPr.ln?.solidFill) return ''
 
   const el = `<div style="${css.join(';')}">${inner}</div>`
@@ -580,13 +583,14 @@ export function buildPptxHtml(
       const spTreeChildren = spTreeNode ? asArray<OrderedNode>(spTreeNode.spTree) : []
 
       const bgColor = resolveSlideBg(cSldChildren, ctx)
+      const isDarkSlide = relativeLuminance(bgColor) < 0.35
       const elementsHtml = renderSpTreeChildren(spTreeChildren, ctx, rels)
       const label = escapeHtml(t('office.slideLabel', { index: i + 1, total: slides.length }))
 
       slidesHtml.push(
         `<section class="pptx-slide-wrap">` +
         `<div class="pptx-slide-num">${label}</div>` +
-        `<div class="pptx-slide" style="background-color:${bgColor};">${elementsHtml}</div>` +
+        `<div class="pptx-slide"${isDarkSlide ? ' data-dark="1"' : ''} style="background-color:${bgColor};">${elementsHtml}</div>` +
         `</section>`
       )
     }
@@ -638,7 +642,8 @@ html, body {
 }
 .pptx-slide p { word-wrap: break-word; overflow-wrap: break-word; }
 .pptx-bu { font-weight: 700; }
-.pptx-link { text-decoration: underline; }
+.pptx-link { color: #1A56DB; text-decoration: underline; }
+.pptx-slide[data-dark="1"] .pptx-link { color: #7DD3FC; }
 .pptx-shape-link { display: contents; text-decoration: none; color: inherit; }
   </style>
 </head>
