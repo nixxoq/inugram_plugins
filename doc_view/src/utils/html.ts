@@ -16,6 +16,56 @@ export function sanitizeSafeUrl(url: string): string {
   return '#'
 }
 
+const PLAIN_URL_RE = /https?:\/\/[^\s<>"'`]+/gi
+
+export function linkifyText(rawText: string, linkClass: string, targetBlank = false): string {
+  if (!rawText) return ''
+  PLAIN_URL_RE.lastIndex = 0
+  let out = ''
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+
+  while ((match = PLAIN_URL_RE.exec(rawText)) !== null) {
+    const start = match.index
+    if (start > lastIndex) out += escapeHtml(rawText.slice(lastIndex, start))
+
+    let url = match[0]
+    let trailing = ''
+    while (url.length > 0) {
+      const ch = url[url.length - 1]
+      if (ch === '.' || ch === ',' || ch === ';' || ch === ':' || ch === '!' || ch === '?') {
+        trailing = ch + trailing
+        url = url.slice(0, -1)
+        continue
+      }
+      if (ch === ')' || ch === ']' || ch === '}') {
+        const open = ch === ')' ? '(' : ch === ']' ? '[' : '{'
+        const opens = url.split(open).length - 1
+        const closes = url.split(ch).length - 1
+        if (closes > opens) {
+          trailing = ch + trailing
+          url = url.slice(0, -1)
+          continue
+        }
+      }
+      break
+    }
+
+    const safe = sanitizeSafeUrl(url)
+    if (safe !== '#') {
+      const targetAttr = targetBlank ? ' target="_blank"' : ''
+      out += `<a href="${safe}" class="${linkClass}"${targetAttr}>${escapeHtml(url)}</a>`
+    } else {
+      out += escapeHtml(url)
+    }
+    if (trailing) out += escapeHtml(trailing)
+    lastIndex = start + match[0].length
+  }
+
+  if (lastIndex < rawText.length) out += escapeHtml(rawText.slice(lastIndex))
+  return out
+}
+
 export function stripHtml(html: string): string {
   return html
     .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
