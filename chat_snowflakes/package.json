@@ -1,0 +1,21 @@
+{
+  "name": "chat-snowflakes",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "inu check",
+    "typecheck": "tsc --noEmit",
+    "build": "inu build",
+    "verify": "inu verify dist/chat_snowflakes.inu.js",
+    "push": "inu push",
+    "dev": "inu dev",
+    "test": "node --experimental-strip-types --import ./tests/register-loader.mjs --test tests/**/*.test.ts",
+    "publish:tg": "node ../scripts/publish-telegram.mjs"
+  },
+  "devDependencies": {
+    "@inugram/cli": "^63.0.0",
+    "@inugram/plugin-types": "^63.0.0",
+    "typescript": "5.7.3"
+  }
+}

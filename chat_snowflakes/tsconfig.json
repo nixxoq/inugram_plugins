@@ -1,0 +1,12 @@
+{
+  "extends": "@inugram/plugin-types/tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": false
+  },
+  "include": [
+    "src/**/*",
+    "inu.config.ts"
+  ]
+}

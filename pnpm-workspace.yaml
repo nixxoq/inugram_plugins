@@ -1,5 +1,6 @@
 packages:
   - 'doc_view'
+  - 'chat_snowflakes'
   - 'plugins/*'
 
 allowBuilds:
@@ -8,3 +9,5 @@ allowBuilds:
 minimumReleaseAgeExclude:
   - '@inugram/cli@49.0.0'
   - '@inugram/plugin-types@49.0.0'
+  - '@inugram/cli@63.0.0'
+  - '@inugram/plugin-types@63.0.0'

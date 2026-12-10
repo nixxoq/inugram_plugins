@@ -8,6 +8,18 @@ importers:
 
   .: {}
 
+  chat_snowflakes:
+    devDependencies:
+      '@inugram/cli':
+        specifier: ^63.0.0
+        version: 63.0.0(@inugram/plugin-types@63.0.0)(typescript@5.7.3)
+      '@inugram/plugin-types':
+        specifier: ^63.0.0
+        version: 63.0.0
+      typescript:
+        specifier: 5.7.3
+        version: 5.7.3
+
   doc_view:
     dependencies:
       fast-xml-parser:
@@ -201,8 +213,27 @@ packages:
       typescript:
         optional: true
 
+  '@inugram/cli@63.0.0':
+    resolution: {integrity: sha512-xO1M+h9Rrx86e3FNI9YAcGlX+2LOkF2/pC1N2mXdcji3qXIuNrC2hkXs4XK30V6Nrk72qUc+YxUygO99k4YBeA==}
+    engines: {node: '>=20'}
+    hasBin: true
+    peerDependencies:
+      '@inugram/plugin-types': '*'
+      '@mtcute/node': '>=0.32.3'
+      typescript: '>=5'
+    peerDependenciesMeta:
+      '@inugram/plugin-types':
+        optional: true
+      '@mtcute/node':
+        optional: true
+      typescript:
+        optional: true
+
   '@inugram/plugin-types@49.0.0':
     resolution: {integrity: sha512-ypV9Cr9yylMlgKfcAv42kE1rFSOj5nCUyldH0VqLe6VB3vztaccAR9zhgtPDG5/WQTQyNHqxIkP5mj95VyS9nA==}
+
+  '@inugram/plugin-types@63.0.0':
+    resolution: {integrity: sha512-+kV4FwX2/MPBD/agwHP+lxpNI2XWmjFOw7sYlHRfVTlcABLUtsMfaXlCojriDRewBV2iwx7kGgNMHXT9F+/SQg==}
 
   '@nodable/entities@3.1.0':
     resolution: {integrity: sha512-LsS/DjHr+uDM647Gru/cA8+J3a3HfhttwCKLyuoyN7yXTFCxKBtSgMQBvrW9yNPa2/zDRUNuGPaH5QUFoa4arQ==}
@@ -482,7 +513,22 @@ snapshots:
       '@inugram/plugin-types': 49.0.0
       typescript: 5.7.3
 
+  '@inugram/cli@63.0.0(@inugram/plugin-types@63.0.0)(typescript@5.7.3)':
+    dependencies:
+      '@fuman/utils': 0.0.19
+      '@oxc-project/types': 0.150.0
+      citty: 0.2.2
+      esbuild: 0.25.12
+      oxc-parser: 0.150.0
+      picocolors: 1.1.1
+      valibot: 1.5.0(typescript@5.7.3)
+    optionalDependencies:
+      '@inugram/plugin-types': 63.0.0
+      typescript: 5.7.3
+
   '@inugram/plugin-types@49.0.0': {}
+
+  '@inugram/plugin-types@63.0.0': {}
 
   '@nodable/entities@3.1.0': {}
 

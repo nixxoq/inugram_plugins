@@ -48,6 +48,7 @@ function resolveTargets(input) {
   const files = [
     ...findInuFiles(path.join(cwd, 'dist')),
     ...findInuFiles(path.join(cwd, 'doc_view', 'dist')),
+    ...findInuFiles(path.join(cwd, 'chat_snowflakes', 'dist')),
   ]
   const pluginsDir = path.join(cwd, 'plugins')
   if (fs.existsSync(pluginsDir)) {

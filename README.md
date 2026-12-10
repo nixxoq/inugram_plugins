@@ -17,6 +17,7 @@ To receive automatic 1-tap plugin updates directly in Inugram:
 | Plugin | Directory | Description |
 | --- | --- | --- |
 | [Doc Viewer](doc_view/README.md) | [`doc_view/`](doc_view/) | In-app document viewer for office files (DOCX, DOC, XLSX, PPTX, ODF, RTF), books (EPUB, FB2, CBZ), archives (ZIP, TAR), and code. |
+| [Chat Snowflakes](chat_snowflakes/README.md) | [`chat_snowflakes/`](chat_snowflakes/) | Native GPU-batched falling snowflakes in Telegram chats (with optional ActionBar/Drawer toggles, presets, and custom symbols). |
 
 ## Development
 
