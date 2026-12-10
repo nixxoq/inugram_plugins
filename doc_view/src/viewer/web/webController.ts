@@ -2,6 +2,7 @@ import { sanitizeHtml } from '../../web/sanitizer.js'
 import { t } from '../../i18n/index.js'
 import { openUrlSafely } from '../../settings.js'
 import {
+  showActionListDialog,
   showJsAlertDialog,
   showJsConfirmDialog,
   showJsPromptDialog,
@@ -14,6 +15,7 @@ export interface WebViewControllerOptions {
 
 const LOCAL_ORIGIN = 'https://docview.local/'
 const LOCAL_MEDIA_PREFIX = 'https://docview.local/m/'
+const LOCAL_MEDIA_PREFIX_LEN = LOCAL_MEDIA_PREFIX.length
 const SAFE_EXTERNAL_URL = /^(https?:\/\/|mailto:|tg:\/\/)/i
 
 let nextClientId = 1
@@ -25,7 +27,15 @@ const chromeCallbacks = new Map<
     onPrompt: (message: string, defaultValue: string, result: JavaObject) => void
   }
 >()
-const webClientCallbacks = new Map<number, { isClosed: () => boolean }>()
+const webClientCallbacks = new Map<
+  number,
+  {
+    activity: JavaObject
+    isClosed: () => boolean
+    themeIndex: () => number
+    density: () => number
+  }
+>()
 
 let webChromeClientClass: DefinedClass | null = null
 let webViewClientClass: DefinedClass | null = null
@@ -116,25 +126,24 @@ function getWebViewClientClass(): DefinedClass {
           body: inu.jvm.routine(function (_view: any, request: any) {
             try {
               const dir: any = (this as any).mediaDir
-              if (dir !== null && request !== null) {
-                const url = request.getUrl().toString()
-                if (url.startsWith(LOCAL_MEDIA_PREFIX)) {
-                  const name = url.substring(LOCAL_MEDIA_PREFIX.length)
-                  if (name.length() > 0 && !name.contains('/') && !name.contains('\\') && !name.contains('..')) {
-                    const file = new (FileCls as any)(dir, name)
-                    if (file.exists() && file.isFile()) {
-                      const lower = name.toLowerCase()
-                      let mime = 'image/png'
-                      if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) mime = 'image/jpeg'
-                      else if (lower.endsWith('.webp')) mime = 'image/webp'
-                      else if (lower.endsWith('.gif')) mime = 'image/gif'
-                      else if (lower.endsWith('.svg')) mime = 'image/svg+xml'
-                      return new (WebResourceResponseCls as any)(mime, null, new (FileInputStreamCls as any)(file))
-                    }
+              const url = request !== null ? request.getUrl().toString() : ''
+              if (dir !== null && url.startsWith(LOCAL_MEDIA_PREFIX)) {
+                const name = url.substring(LOCAL_MEDIA_PREFIX_LEN)
+                if (name.length() > 0 && !name.contains('/') && !name.contains('\\') && !name.contains('..')) {
+                  const file = new (FileCls as any)(dir, name)
+                  if (file.exists() && file.isFile()) {
+                    const lower = name.toLowerCase()
+                    let mime = 'image/png'
+                    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) mime = 'image/jpeg'
+                    else if (lower.endsWith('.webp')) mime = 'image/webp'
+                    else if (lower.endsWith('.gif')) mime = 'image/gif'
+                    else if (lower.endsWith('.svg')) mime = 'image/svg+xml'
+                    return new (WebResourceResponseCls as any)(mime, null, new (FileInputStreamCls as any)(file))
                   }
                 }
               }
-            } catch { }
+            } catch {
+            }
             return new (WebResourceResponseCls as any)('text/plain', 'utf-8', new (ByteArrayInputStreamCls as any)(emptyBytes))
           }),
         },
@@ -149,15 +158,21 @@ function getWebViewClientClass(): DefinedClass {
               const cb = webClientCallbacks.get(Number(self.getField('id')))
               if (cb?.isClosed()) return true
 
-              if (SAFE_EXTERNAL_URL.test(url)) {
-                inu.ui.dialog({
-                  title: t('security.externalLinkTitle'),
-                  message: t('security.externalLinkMessage', { url }),
-                  positive: t('common.open'),
-                  negative: t('common.cancel'),
-                }).then((res) => {
-                  if (res === 'positive') openUrlSafely(url)
-                }).catch(() => { })
+              if (SAFE_EXTERNAL_URL.test(url) && cb) {
+                showActionListDialog(
+                  cb.activity,
+                  t('security.externalLinkTitle'),
+                  [
+                    { label: t('common.open'), action: () => openUrlSafely(url) },
+                    { label: t('common.cancel'), action: () => { } },
+                  ],
+                  {
+                    message: t('security.externalLinkMessage', { url }),
+                    themeIndex: cb.themeIndex(),
+                    density: cb.density(),
+                    isClosed: cb.isClosed,
+                  }
+                )
               }
             } catch (err) {
               console.error('[DocViewer] shouldOverrideUrlLoading error:', err)
@@ -273,7 +288,12 @@ export class WebViewController {
     wvClient.setField('id', id)
     wvClient.setField('mediaDir', null)
     this.webViewClient = wvClient
-    webClientCallbacks.set(id, { isClosed: this.isClosed })
+    webClientCallbacks.set(id, {
+      activity: this.activity,
+      isClosed: this.isClosed,
+      themeIndex: () => this.options.themeIndex?.() ?? 0,
+      density: () => this.options.density?.() ?? 1,
+    })
     wv.call('setWebViewClient', wvClient)
 
     return wv
