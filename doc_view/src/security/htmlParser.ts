@@ -16,18 +16,9 @@ export interface HtmlToken {
   raw?: string
 }
 
-export interface HtmlNode {
-  type: 'element' | 'text' | 'comment' | 'doctype'
-  tagName?: string
-  attributes?: Record<string, string>
-  children?: HtmlNode[]
-  text?: string
-  selfClosing?: boolean
-}
-
 const VOID_ELEMENTS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
-  'link', 'meta', 'param', 'source', 'track', 'wbr'
+  'link', 'meta', 'param', 'source', 'track', 'wbr',
 ])
 
 const RAW_TEXT_ELEMENTS = new Set([
@@ -261,87 +252,4 @@ function parseAttributes(attrStr: string): HtmlAttribute[] {
   }
 
   return attrs
-}
-
-export function parseHtml(html: string): HtmlNode {
-  const tokens = tokenizeHtml(html)
-  const root: HtmlNode = { type: 'element', tagName: 'root', children: [] }
-  const stack: HtmlNode[] = [root]
-
-  for (const token of tokens) {
-    const current = stack[stack.length - 1]
-
-    if (token.type === 'text' || token.type === 'comment' || token.type === 'doctype') {
-      current.children = current.children || []
-      current.children.push({ type: token.type, text: token.text })
-    } else if (token.type === 'startTag') {
-      const attrs: Record<string, string> = {}
-      if (token.attributes) {
-        for (const attr of token.attributes) attrs[attr.name] = attr.value
-      }
-
-      const elementNode: HtmlNode = {
-        type: 'element',
-        tagName: token.tagName,
-        attributes: attrs,
-        children: [],
-        selfClosing: token.selfClosing,
-      }
-
-      current.children = current.children || []
-      current.children.push(elementNode)
-
-      if (!token.selfClosing && token.tagName && !VOID_ELEMENTS.has(token.tagName)) {
-        stack.push(elementNode)
-      }
-    } else if (token.type === 'endTag') {
-      const closeTag = token.tagName
-      if (!closeTag) continue
-
-      let foundIndex = -1
-      for (let s = stack.length - 1; s >= 1; s--) {
-        if (stack[s].tagName === closeTag) {
-          foundIndex = s
-          break
-        }
-      }
-      if (foundIndex !== -1) stack.length = foundIndex
-    }
-  }
-
-  return root
-}
-
-export function serializeHtml(node: HtmlNode | HtmlNode[]): string {
-  if (Array.isArray(node)) return node.map((n) => serializeHtml(n)).join('')
-  if (node.type === 'text') return escapeHtmlText(node.text || '')
-  if (node.type === 'comment') return `<!--${node.text || ''}-->`
-  if (node.type === 'doctype') return `<!DOCTYPE ${node.text || 'html'}>`
-
-  if (node.type === 'element') {
-    if (node.tagName === 'root') return (node.children || []).map((c) => serializeHtml(c)).join('')
-
-    const tag = node.tagName || 'div'
-    const attrParts: string[] = []
-    if (node.attributes) {
-      for (const [k, v] of Object.entries(node.attributes)) {
-        attrParts.push(`${k}="${escapeHtmlAttribute(v)}"`)
-      }
-    }
-    const attrStr = attrParts.length > 0 ? ' ' + attrParts.join(' ') : ''
-
-    if (VOID_ELEMENTS.has(tag) || node.selfClosing) return `<${tag}${attrStr}>`
-    const inner = (node.children || []).map((c) => serializeHtml(c)).join('')
-    return `<${tag}${attrStr}>${inner}</${tag}>`
-  }
-
-  return ''
-}
-
-function escapeHtmlText(text: string): string {
-  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
-
-function escapeHtmlAttribute(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }

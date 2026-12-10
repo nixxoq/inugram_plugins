@@ -20,7 +20,6 @@ function resolveCanonicalMethod(): JavaMethod {
 export function registerDocViewerHook(): Disposer {
   const method = resolveCanonicalMethod()
   let rawHookDisposer: Disposer | null = null
-  let rawActionDisposer: Disposer | null = null
 
   try {
     rawHookDisposer = inu.xposed.hookMethod(method, {
@@ -68,17 +67,6 @@ export function registerDocViewerHook(): Disposer {
       },
     })
     hookDisposer = rawHookDisposer
-
-    rawActionDisposer = inu.registerMessageAction({
-      id: 'net.nixxo.doc_viewer.prototype_action',
-      text: '[DocViewer] View Document',
-      placements: ['bubble', 'selection'],
-      visible: (ctx) => Boolean(ctx.messages[0] && ctx.messages[0].mediaType === 'document'),
-      callback: (ctx) => {
-        const msg = ctx.messages[0]
-        if (msg) inu.ui.toast(`Document #${msg.id}`)
-      },
-    })
   } catch (registrationErr) {
     try { rawHookDisposer?.() } catch { }
     hookDisposer = null
@@ -91,13 +79,12 @@ export function registerDocViewerHook(): Disposer {
     if (disposed) return
     disposed = true
 
-    let disposalErr: unknown = null
-    try { rawHookDisposer?.() } catch (err) { disposalErr = err }
-    try { rawActionDisposer?.() } catch (err) { if (!disposalErr) disposalErr = err }
-
-    hookDisposer = null
-    isInterceptionActive = false
-    if (disposalErr) throw disposalErr
+    try {
+      rawHookDisposer?.()
+    } finally {
+      hookDisposer = null
+      isInterceptionActive = false
+    }
   }) as Disposer
 
   combinedDisposer[Symbol.dispose] = () => { combinedDisposer() }

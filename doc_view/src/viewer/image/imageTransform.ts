@@ -8,7 +8,6 @@ export interface ImageGesturesCallback {
   onPagePrev?: () => void
   onPageNext?: () => void
   onSubtitleUpdate?: () => void
-  isMinimalMode?: boolean
 }
 
 export class ImageTransformController {
@@ -282,18 +281,6 @@ export class ImageTransformController {
     return registerTouch(iv, (_view, event) => {
       const action = Number(event.call('getAction')) & 0xff
       const pointerCount = Number(event.call('getPointerCount'))
-
-      if (callbacks.isMinimalMode) {
-        if (action === 0) {
-          downTime = Date.now()
-          return true
-        }
-        if (action === 1 || action === 3) {
-          if (Date.now() - downTime < 260) callbacks.onSingleTap()
-          return true
-        }
-        return true
-      }
 
       if (action === 0) {
         downX = Number(event.call('getX'))

@@ -1,16 +1,11 @@
-import { XMLParser } from 'fast-xml-parser'
+import { createXmlParser, asArray, extractXmlText } from '../utils/xml.js'
 import type { PaginatedDoc } from '../types.js'
-import { readZipEntryText, readZipEntryBase64 } from '../archive/zip/helper.js'
+import { openZipFile, closeZipFile, readZipEntryText, readZipEntryBase64 } from '../archive/zip/helper.js'
 import { escapeHtml, sanitizeSafeUrl } from '../utils/html.js'
 import { renderOfficeHtmlShell } from './render.js'
 import { t } from '../i18n/index.js'
 
-const xmlParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  removeNSPrefix: true,
-  trimValues: false,
-})
+const xmlParser = createXmlParser()
 
 interface RunStyle {
   bold?: boolean
@@ -149,11 +144,7 @@ function parseStylesXml(stylesXml: string | null): DocxStyles {
       if (docDefaults.pPrDefault?.pPr) result.defaults.para = parseParaProperties(docDefaults.pPrDefault.pPr)
     }
 
-    const rawStyles = Array.isArray(stylesNode.style)
-      ? stylesNode.style
-      : stylesNode.style
-        ? [stylesNode.style]
-        : []
+    const rawStyles = asArray(stylesNode.style)
 
     for (const s of rawStyles) {
       const id = s['@_styleId']
@@ -201,11 +192,7 @@ function parseRelationships(relsXml: string | null): Map<string, { target: strin
   if (!relsXml) return rels
 
   try {
-    const rawRels = Array.isArray(xmlParser.parse(relsXml)?.Relationships?.Relationship)
-      ? xmlParser.parse(relsXml).Relationships.Relationship
-      : xmlParser.parse(relsXml)?.Relationships?.Relationship
-        ? [xmlParser.parse(relsXml).Relationships.Relationship]
-        : []
+    const rawRels = asArray(xmlParser.parse(relsXml)?.Relationships?.Relationship)
 
     for (const r of rawRels) {
       const id = r['@_Id']
@@ -223,24 +210,16 @@ function parseNumberingXml(numberingXml: string | null): Map<string, NumberingDe
 
   try {
     const parsed = xmlParser.parse(numberingXml)
-    const abstractNums = Array.isArray(parsed?.numbering?.abstractNum)
-      ? parsed.numbering.abstractNum
-      : parsed?.numbering?.abstractNum
-        ? [parsed.numbering.abstractNum]
-        : []
+    const abstractNums = asArray(parsed?.numbering?.abstractNum)
 
     const abstractMap = new Map<string, NumberingDef>()
     for (const an of abstractNums) {
       const anId = an['@_abstractNumId']
-      const lvl = Array.isArray(an.lvl) ? an.lvl[0] : an.lvl
+      const lvl = asArray(an.lvl)[0]
       abstractMap.set(anId, { format: lvl?.numFmt?.['@_val'] || 'bullet' })
     }
 
-    const nums = Array.isArray(parsed?.numbering?.num)
-      ? parsed.numbering.num
-      : parsed?.numbering?.num
-        ? [parsed.numbering.num]
-        : []
+    const nums = asArray(parsed?.numbering?.num)
 
     for (const num of nums) {
       const numId = num['@_numId']
@@ -256,6 +235,7 @@ function parseNumberingXml(numberingXml: string | null): Map<string, NumberingDe
 
 export class DocxHtmlConverter {
   private filePath: string
+  private zip: JavaObject | null
   private styles: DocxStyles
   private rels: Map<string, { target: string; type: string }>
   private numbering: Map<string, NumberingDef>
@@ -263,19 +243,26 @@ export class DocxHtmlConverter {
 
   constructor(filePath: string) {
     this.filePath = filePath
-    this.styles = parseStylesXml(readZipEntryText(filePath, 'word/styles.xml'))
-    this.rels = parseRelationships(readZipEntryText(filePath, 'word/_rels/document.xml.rels'))
-    this.numbering = parseNumberingXml(readZipEntryText(filePath, 'word/numbering.xml'))
+    this.zip = openZipFile(filePath)
+    const src = this.zip || filePath
+    this.styles = parseStylesXml(readZipEntryText(src, 'word/styles.xml'))
+    this.rels = parseRelationships(readZipEntryText(src, 'word/_rels/document.xml.rels'))
+    this.numbering = parseNumberingXml(readZipEntryText(src, 'word/numbering.xml'))
   }
 
   public convert(): string {
-    const documentXml = readZipEntryText(this.filePath, 'word/document.xml')
-    if (!documentXml) throw new Error(t('office.docxNotFound'))
+    try {
+      const documentXml = readZipEntryText(this.zip || this.filePath, 'word/document.xml')
+      if (!documentXml) throw new Error(t('office.docxNotFound'))
 
-    const body = xmlParser.parse(documentXml)?.document?.body
-    if (!body) return `<div class="docx-empty">${t('office.emptyDoc')}</div>`
+      const body = xmlParser.parse(documentXml)?.document?.body
+      if (!body) return `<div class="docx-empty">${t('office.emptyDoc')}</div>`
 
-    return this.parseBodyNodes(body)
+      return this.parseBodyNodes(body)
+    } finally {
+      closeZipFile(this.zip)
+      this.zip = null
+    }
   }
 
   private parseBodyNodes(node: any): string {
@@ -438,7 +425,7 @@ export class DocxHtmlConverter {
       let targetPath = rel.target.replace(/^\//, '')
       if (!targetPath.startsWith('word/')) targetPath = `word/${targetPath}`
 
-      const base64Data = readZipEntryBase64(this.filePath, targetPath)
+      const base64Data = readZipEntryBase64(this.zip || this.filePath, targetPath)
       if (!base64Data) return ''
 
       const lower = targetPath.toLowerCase()
@@ -497,10 +484,7 @@ export class DocxHtmlConverter {
   }
 
   private extractRawText(node: any): string {
-    if (!node) return ''
-    if (typeof node === 'string') return node
-    if (typeof node === 'number') return String(node)
-    return node['#text'] !== undefined ? String(node['#text']) : ''
+    return extractXmlText(node)
   }
 
   private findFirstByTag(obj: any, tag: string): any {

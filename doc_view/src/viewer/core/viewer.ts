@@ -20,7 +20,7 @@ import {
 } from '../../archive/errors.js'
 import { filterAndSortComicEntries } from '../../books/comic.js'
 import { readZipCatalog, type ZipEntryInfo } from '../../archive/zip/helper.js'
-import { sniffHeaderMagic } from '../../detector.js'
+import { getKindForFormat, sniffHeaderMagic } from '../../detector.js'
 import {
   registerClick,
   registerDismiss,
@@ -31,11 +31,8 @@ import {
 import {
   THEMES,
   getFontNames,
-  getFormatLabel,
-  getWebLabel,
   getArchiveLabel,
   toColorInt,
-  formatFileSize,
   isMainThread,
 } from './viewerThemes.js'
 import { t } from '../../i18n/index.js'
@@ -46,6 +43,19 @@ import {
   getSystemDimension,
   openExternallySafe,
 } from './viewerUiUtils.js'
+import {
+  buildTopBarView,
+  buildBottomPagerView,
+  computeViewerSubtitle,
+  type ChromeContext,
+} from './viewerChrome.js'
+import {
+  resolveFormatDisplayLabel,
+  buildVisualMenuItems,
+  buildWebMenuItems,
+  buildArchiveMenuItems,
+  buildTextMenuItems,
+} from './viewerMenus.js'
 import { ImageTransformController } from '../image/imageTransform.js'
 import { WebViewController } from '../web/webController.js'
 import { ArchiveBrowserUi, type ArchiveBrowserCallbacks } from '../archive/archiveBrowserUi.js'
@@ -70,9 +80,7 @@ const activeViewers = new Set<DocViewer>()
 export function closeAllViewers(): void {
   detachAllViewListeners()
   for (const viewer of activeViewers) {
-    try {
-      viewer.dismiss()
-    } catch { }
+    try { viewer.dismiss() } catch { }
   }
   activeViewers.clear()
 }
@@ -95,12 +103,7 @@ export class DocViewer {
   private fileSize: number
   private density = 1.0
 
-  public archiveContext?: {
-    archivePath: string
-    entryPath: string
-    archivePassword?: string
-    charset?: string
-  }
+  public archiveContext?: DocViewerOptions['archiveContext']
 
   private dialog: JavaObject | null = null
   private currentMenuDialog: JavaObject | null = null
@@ -138,7 +141,6 @@ export class DocViewer {
   private pdfPageCount = 0
   private imageView: JavaObject | null = null
   private isInverted = false
-  private readonly isMinimalMode = false
 
   public ownershipLease: ViewerOwnershipLease | null = null
   public parentViewer: DocViewer | null = null
@@ -180,18 +182,13 @@ export class DocViewer {
     const dotIndex = this.fileName.lastIndexOf('.')
     this.fileExtension = dotIndex !== -1 ? this.fileName.slice(dotIndex + 1).toLowerCase() : ''
 
-    this.isPdf = this.format === 'pdf'
-    this.isImage = this.format === 'image'
+    const kind = getKindForFormat(this.format)
+    this.isPdf = kind === 'pdf'
     this.isComic = this.format === 'comic'
-    this.isWeb =
-      this.format === 'web' ||
-      this.format === 'doc' ||
-      this.format === 'docx' ||
-      this.format === 'odf' ||
-      this.format === 'rtf' ||
-      this.format === 'xlsx' ||
-      this.format === 'csv'
+    this.isImage = kind === 'image' && !this.isComic
+    this.isWeb = kind === 'web'
     this.isArchive = this.format === 'archive'
+
     this.isInverted = Boolean(settings.get('invert'))
     this.themeIndex = Math.max(0, Math.min(THEMES.length - 1, Number(settings.get('theme') || 0)))
     this.fontSize = Math.max(8, Math.min(34, Number(settings.get('text_size') || 15.0)))
@@ -201,6 +198,16 @@ export class DocViewer {
 
   setOwnershipLease(lease: ViewerOwnershipLease): void {
     this.ownershipLease = lease
+  }
+
+  private getChromeContext(): ChromeContext {
+    return {
+      activity: this.activity,
+      density: this.density,
+      themeIndex: this.themeIndex,
+      registeredListeners: this.registeredListeners,
+      runOnUiThread: (action) => this.runOnUiThread(action),
+    }
   }
 
   show(): void {
@@ -220,23 +227,16 @@ export class DocViewer {
     const dialog = new (inu.jvm.cls('android.app.Dialog'))(act, themeStyleId)
     this.dialog = dialog
 
+    const isMediaSurface = this.isImage || this.isPdf || this.isComic
     const win = dialog.call('getWindow') as JavaObject
     try {
-      const ColorDrawableCls = inu.jvm.cls('android.graphics.drawable.ColorDrawable')
-      const winBg = this.isImage || this.isPdf || this.isComic ? 0xff09090d : THEMES[this.themeIndex].bg
-      win.call('setBackgroundDrawable', new ColorDrawableCls(toColorInt(winBg)))
-
+      const winBg = isMediaSurface ? 0xff09090d : THEMES[this.themeIndex].bg
+      win.call('setBackgroundDrawable', new (inu.jvm.cls('android.graphics.drawable.ColorDrawable'))(toColorInt(winBg)))
       const attrs = win.call('getAttributes') as JavaObject
       attrs.setField('windowAnimations', 0x01030002)
       win.call('setAttributes', attrs)
-
-      try {
-        win.call('setLayout', -1, -1)
-      } catch { }
-
-      if (settings.get('keepon')) {
-        win.call('addFlags', 128)
-      }
+      try { win.call('setLayout', -1, -1) } catch { }
+      if (settings.get('keepon')) win.call('addFlags', 128)
     } catch { }
 
     const FrameLayoutCls = inu.jvm.cls('android.widget.FrameLayout')
@@ -246,10 +246,10 @@ export class DocViewer {
     const GravityCls = inu.jvm.cls('android.view.Gravity')
 
     const root = new FrameLayoutCls(act)
-    root.call('setBackgroundColor', toColorInt(this.isImage || this.isPdf || this.isComic ? 0xff09090d : THEMES[this.themeIndex].bg))
+    root.call('setBackgroundColor', toColorInt(isMediaSurface ? 0xff09090d : THEMES[this.themeIndex].bg))
     this.rootView = root
 
-    if (this.isImage || this.isPdf || this.isComic) {
+    if (isMediaSurface) {
       const ImageViewCls = inu.jvm.cls('android.widget.ImageView')
       const ScaleTypeCls = inu.jvm.cls('android.widget.ImageView$ScaleType')
 
@@ -266,7 +266,6 @@ export class DocViewer {
         onPagePrev: () => this.goToPage(this.currentPage - 1),
         onPageNext: () => this.goToPage(this.currentPage + 1),
         onSubtitleUpdate: () => this.updateSubtitle(),
-        isMinimalMode: this.isMinimalMode,
       })
       root.call('addView', iv, new FrameLayoutLayoutParamsCls(-1, -1))
     } else if (this.isWeb) {
@@ -278,9 +277,8 @@ export class DocViewer {
       this.webView = wv
 
       const isMd = this.fileExtension === 'md' || this.fileExtension === 'markdown' || this.fileExtension === 'mdown'
-      const isOffice = this.format === 'doc' || this.format === 'docx' || this.format === 'odf' || this.format === 'rtf' || this.format === 'xlsx' || this.format === 'csv'
-      const bgColor = isMd || isOffice ? THEMES[this.themeIndex].bg : 0xffffffff
-      wv.call('setBackgroundColor', toColorInt(bgColor))
+      const isOffice = this.format !== 'web'
+      wv.call('setBackgroundColor', toColorInt(isMd || isOffice ? THEMES[this.themeIndex].bg : 0xffffffff))
 
       const lp = new FrameLayoutLayoutParamsCls(-1, -1)
       const isSpreadsheet = this.format === 'xlsx' || this.format === 'csv' || (this.format === 'odf' && (this.fileExtension === 'ods' || this.fileExtension === 'ots'))
@@ -295,16 +293,8 @@ export class DocViewer {
 
       const tv = new TextViewCls(act)
       tv.call('setLineSpacing', 0.0, 1.25)
-      tv.call(
-        'setPadding',
-        dp(18, this.density),
-        statusBarHeight + dp(86, this.density),
-        dp(18, this.density),
-        navBarHeight + dp(130, this.density)
-      )
-      try {
-        tv.call('setTextIsSelectable', true)
-      } catch { }
+      tv.call('setPadding', dp(18, this.density), statusBarHeight + dp(86, this.density), dp(18, this.density), navBarHeight + dp(130, this.density))
+      try { tv.call('setTextIsSelectable', true) } catch { }
 
       this.registeredListeners.push(registerClick(tv, () => this.toggleChrome()))
       this.textView = tv
@@ -323,9 +313,41 @@ export class DocViewer {
     this.loadingView = ld
     root.call('addView', ld, new FrameLayoutLayoutParamsCls(-1, -2, GravityCls.getStaticField('CENTER')))
 
-    this.buildTopBar(root, statusBarHeight)
+    const top = buildTopBarView(
+      this.getChromeContext(),
+      root,
+      statusBarHeight,
+      this.fileName,
+      () => {
+        if (this.isArchive && this.archiveBrowser && this.archiveBrowser.currentArchiveFolder !== '') {
+          this.archiveBrowser.navigateUp(this.getArchiveCallbacks())
+        } else {
+          this.dismiss()
+        }
+      },
+      () => this.showMenu()
+    )
+    this.topBar = top.topBar
+    this.subTitleView = top.subTitleView
+    this.topBarCloseBtn = top.closeBtn
+    this.archiveBrowser?.setTopBarCloseBtn(top.closeBtn)
+    this.updateSubtitle()
+
     if (!this.isImage && !this.isWeb && !this.isArchive) {
-      this.buildBottomPager(root, navBarHeight)
+      const bottom = buildBottomPagerView(
+        this.getChromeContext(),
+        root,
+        navBarHeight,
+        () => this.goToPage(this.currentPage - 1),
+        () => this.showJumpDialog(),
+        () => this.goToPage(this.currentPage + 1)
+      )
+      this.bottomBox = bottom.bottomBox
+      this.pager = bottom.bottomBox
+      this.prevButton = bottom.prevButton
+      this.counterView = bottom.counterView
+      this.nextButton = bottom.nextButton
+      this.updateCounter()
     }
 
     dialog.call('setContentView', root)
@@ -334,9 +356,7 @@ export class DocViewer {
 
     activeViewers.add(this)
     dialog.call('show')
-    try {
-      (dialog.call('getWindow') as JavaObject).call('setLayout', -1, -1)
-    } catch { }
+    try { (dialog.call('getWindow') as JavaObject).call('setLayout', -1, -1) } catch { }
 
     this.startBackgroundLoad()
   }
@@ -355,24 +375,17 @@ export class DocViewer {
 
     const doDismiss = () => {
       if (this.currentMenuDialog) {
-        try {
-          this.currentMenuDialog.call('dismiss')
-        } catch { }
+        try { this.currentMenuDialog.call('dismiss') } catch { }
         this.currentMenuDialog = null
       }
       if (this.dialog) {
-        try {
-          this.dialog.call('dismiss')
-        } catch { }
+        try { this.dialog.call('dismiss') } catch { }
       }
       this.cleanup()
     }
 
-    if (isMainThread()) {
-      doDismiss()
-    } else {
-      this.runOnUiThread(doDismiss)
-    }
+    if (isMainThread()) doDismiss()
+    else this.runOnUiThread(doDismiss)
   }
 
   private detachListeners(): void {
@@ -382,16 +395,11 @@ export class DocViewer {
         this.imageView.call('setOnClickListener', null)
       } catch { }
     }
-    if (this.dialog) {
+    for (const dlg of [this.dialog, this.currentMenuDialog]) {
+      if (!dlg) continue
       try {
-        this.dialog.call('setOnDismissListener', null)
-        this.dialog.call('setOnKeyListener', null)
-      } catch { }
-    }
-    if (this.currentMenuDialog) {
-      try {
-        this.currentMenuDialog.call('setOnDismissListener', null)
-        this.currentMenuDialog.call('setOnKeyListener', null)
+        dlg.call('setOnDismissListener', null)
+        dlg.call('setOnKeyListener', null)
       } catch { }
     }
   }
@@ -408,9 +416,7 @@ export class DocViewer {
     this.detachListeners()
 
     if (this.currentMenuDialog) {
-      try {
-        this.currentMenuDialog.call('dismiss')
-      } catch { }
+      try { this.currentMenuDialog.call('dismiss') } catch { }
       this.currentMenuDialog = null
     }
 
@@ -426,9 +432,7 @@ export class DocViewer {
     }
 
     if (this.pdfDoc) {
-      try {
-        this.pdfDoc.close()
-      } catch { }
+      try { this.pdfDoc.close() } catch { }
       this.pdfDoc = null
     }
 
@@ -441,20 +445,15 @@ export class DocViewer {
     }
 
     this.imageTransform = null
-
     cleanupAllListeners(this.registeredListeners)
     this.registeredListeners = []
 
-    if (this.ownershipLease) {
-      const lease = this.ownershipLease
-      this.ownershipLease = null
-      lease.release().catch((err) => console.error('[DocViewer] ownershipLease.release error:', err))
-    }
-
-    if (this.comicPageLease) {
-      const lease = this.comicPageLease
-      this.comicPageLease = null
-      lease.release().catch((err) => console.error('[DocViewer] comicPageLease.release error:', err))
+    const leasesToRelease = [this.ownershipLease, this.comicPageLease, ...this.heldExternalLeases]
+    this.ownershipLease = null
+    this.comicPageLease = null
+    this.heldExternalLeases = []
+    for (const lease of leasesToRelease) {
+      lease?.release().catch(() => { })
     }
 
     if (this.comicCancellationToken) {
@@ -462,15 +461,8 @@ export class DocViewer {
       this.comicCancellationToken = null
     }
 
-    for (const lease of this.heldExternalLeases) {
-      lease.release().catch(() => { })
-    }
-    this.heldExternalLeases = []
-
     if (this.isArchive || this.isComic) {
-      closeArchiveSession(this.filePath).catch((err) => {
-        console.error('[DocViewer] closeArchiveSession error:', err)
-      })
+      closeArchiveSession(this.filePath).catch((err) => console.error('[DocViewer] closeArchiveSession error:', err))
     }
 
     activeViewers.delete(this)
@@ -490,217 +482,20 @@ export class DocViewer {
       }
     })
 
-    if (
-      this.fileExtension === 'tar' ||
-      this.fileExtension === 'tgz' ||
-      this.fileExtension === 'tbz2' ||
-      this.fileExtension === 'txz'
-    ) {
+    if (['tar', 'tgz', 'tbz2', 'txz'].includes(this.fileExtension)) {
       this.runOnUiThread(() => this.showError(t('viewer.unsupportedTar')))
       return
     }
-
     if (this.fileExtension === 'cbr' || this.fileExtension === 'rar') {
       this.runOnUiThread(() => this.showError(t('viewer.unsupportedRar')))
       return
     }
 
-    if (this.isComic) {
-      setTimeout(async () => {
-        try {
-          const centralDir = readZipCatalog(this.filePath)
-          const comicEntries = filterAndSortComicEntries(centralDir.entries)
-          if (comicEntries.length === 0) throw new Error(t('viewer.noComicImages'))
-          if (this.isClosed) return
-
-          this.comicEntries = comicEntries
-          this.comicTotalPages = comicEntries.length
-
-          let startPage = 0
-          if (settings.get('remember')) {
-            startPage = Math.max(0, Math.min(this.comicTotalPages - 1, this.getSavedPosition()))
-          }
-          this.currentPage = startPage
-          await this.loadComicPage(startPage)
-        } catch (err: any) {
-          if (this.isClosed) return
-          const message = String(err?.message || err)
-          this.runOnUiThread(() => this.showError(t('viewer.openFailed', { error: message })))
-        }
-      }, 0)
-      return
-    }
-
-    if (this.isPdf) {
-      setTimeout(async () => {
-        try {
-          const doc = openPdfDocument(this.filePath)
-          if (this.isClosed) {
-            doc.close()
-            return
-          }
-          this.pdfDoc = doc
-          this.pdfPageCount = doc.getPageCount()
-
-          let startPage = 0
-          if (settings.get('remember')) {
-            startPage = Math.max(0, Math.min(this.pdfPageCount - 1, this.getSavedPosition()))
-          }
-          this.currentPage = startPage
-          await this.loadPdfPage(startPage)
-        } catch (err: any) {
-          if (this.isClosed) return
-          const message = String(err?.message || err)
-          this.runOnUiThread(() => {
-            this.showError(t('viewer.openPdfError', { error: message }))
-            try {
-              inu.ui
-                .dialog({
-                  title: t('common.error'),
-                  message: `${message}\n\n${t('common.openExternal')}`,
-                  positive: t('common.ok'),
-                  negative: t('common.cancel'),
-                })
-                .then((result) => {
-                  if (result === 'positive' && this.activity) {
-                    openExternallySafe(this.activity, this.filePath, 'application/pdf')
-                    this.dismiss()
-                  }
-                })
-            } catch { }
-          })
-        }
-      }, 0)
-      return
-    }
-
-    if (this.isImage) {
-      setTimeout(async () => {
-        try {
-          const res = this.activity.call('getResources') as JavaObject
-          const dm = res.call('getDisplayMetrics') as JavaObject
-          const w = Number(dm.getField('widthPixels')) || 1080
-          const h = Number(dm.getField('heightPixels')) || 1920
-
-          const decoded = await loadImageBitmapAsync(this.filePath, Math.min(2560, w * 2), Math.min(2560, h * 2))
-          if (this.isClosed) {
-            try {
-              decoded.bitmap.call('recycle')
-            } catch { }
-            return
-          }
-
-          this.runOnUiThread(() => this.onImageLoaded(decoded))
-        } catch (err: any) {
-          if (this.isClosed) return
-          this.runOnUiThread(() => this.showError(String(err?.message || err)))
-        }
-      }, 0)
-      return
-    }
-
-    if (this.isWeb) {
-      setTimeout(async () => {
-        try {
-          const currentTheme = THEMES[this.themeIndex]
-          const themeColors = {
-            bg: currentTheme.cssBg || '#09090d',
-            fg: currentTheme.cssFg || '#e0e0e0',
-            alt: currentTheme.cssAlt || '#181820',
-          }
-
-          const rawHtml = await buildHtmlDocumentAsync(this.filePath, this.format, this.fileExtension, themeColors)
-
-          let bundledHtml = rawHtml
-          if (this.format === 'web') {
-            bundledHtml = await bundleHtmlResources(rawHtml, {
-              filePath: this.filePath,
-              archiveContext: this.archiveContext,
-            })
-          }
-          this.rawDocumentHtml = bundledHtml
-
-          if (this.isClosed) return
-
-          if (this.format === 'web') {
-            const report = inspectActiveContent(bundledHtml, this.fileExtension)
-            this.currentActiveContentReport = report
-
-            if (report.hasActiveContent && !this.isJsAllowedForCurrentDoc) {
-              this.runOnUiThread(() => {
-                if (this.isClosed) return
-                if (this.loadingView) this.loadingView.call('setVisibility', 8)
-                this.showJsConfirmationDialog((decision) => {
-                  if (decision === 'open_without_js') {
-                    this.isJsAllowedForCurrentDoc = false
-                    this.loadHtmlIntoWebView(sanitizeHtml(bundledHtml, { allowInlineScripts: false }), false)
-                  } else if (decision === 'enable_js') {
-                    this.isJsAllowedForCurrentDoc = true
-                    this.loadHtmlIntoWebView(sanitizeHtml(bundledHtml, { allowInlineScripts: true }), true)
-                  } else {
-                    this.dismiss()
-                  }
-                })
-              })
-              return
-            }
-
-            const enableJs = this.isJsAllowedForCurrentDoc
-            this.runOnUiThread(() => {
-              this.loadHtmlIntoWebView(sanitizeHtml(bundledHtml, { allowInlineScripts: enableJs }), enableJs)
-            })
-          } else {
-            const isSpreadsheet =
-              this.format === 'xlsx' ||
-              this.format === 'csv' ||
-              (this.format === 'odf' && (this.fileExtension === 'ods' || this.fileExtension === 'ots'))
-            this.runOnUiThread(() => this.loadHtmlIntoWebView(rawHtml, isSpreadsheet))
-          }
-        } catch (err: any) {
-          if (this.isClosed) return
-          this.runOnUiThread(() => this.showError(t('viewer.loadDocError', { error: String(err?.message || err) })))
-        }
-      }, 0)
-      return
-    }
-
-    if (this.isArchive) {
-      setTimeout(async () => {
-        try {
-          const enc = this.archiveBrowser?.archiveEncoding ?? 'auto'
-          const charset = desiredCharset || (enc === 'auto' ? undefined : enc)
-          const tree = loadArchiveTree(this.filePath, charset)
-          if (this.isClosed) return
-
-          if (this.archiveBrowser) {
-            this.archiveBrowser.archiveTree = tree
-            this.archiveBrowser.currentArchiveFolder = ''
-          }
-
-          this.runOnUiThread(() => {
-            if (this.isClosed) return
-            if (this.loadingView) this.loadingView.call('setVisibility', 8)
-            this.renderArchiveCurrentFolder()
-            this.updateSubtitle()
-          })
-        } catch (err: any) {
-          if (this.isClosed) return
-          const magic = sniffHeaderMagic(this.filePath)
-          if (!magic.isZip && magic.isXmlOrText) {
-            const fp = this.filePath
-            const fn = this.fileName
-            const sz = this.fileSize
-            this.dismiss()
-            launchDocViewerAsync(fp, fn, 'text/plain', 'text', sz).catch(console.error)
-            return
-          }
-          this.runOnUiThread(() => {
-            this.showError(t('viewer.readArchiveCatalogError', { error: String(err?.message || err) }))
-          })
-        }
-      }, 0)
-      return
-    }
+    if (this.isComic) return this.loadComicAsync()
+    if (this.isPdf) return this.loadPdfAsync()
+    if (this.isImage) return this.loadImageAsync()
+    if (this.isWeb) return this.loadWebAsync()
+    if (this.isArchive) return this.loadArchiveAsync(desiredCharset)
 
     setTimeout(async () => {
       try {
@@ -710,6 +505,170 @@ export class DocViewer {
       } catch (err: any) {
         if (this.isClosed) return
         this.runOnUiThread(() => this.showError(String(err?.message || err)))
+      }
+    }, 0)
+  }
+
+  private loadComicAsync(): void {
+    setTimeout(async () => {
+      try {
+        const centralDir = readZipCatalog(this.filePath)
+        const comicEntries = filterAndSortComicEntries(centralDir.entries)
+        if (comicEntries.length === 0) throw new Error(t('viewer.noComicImages'))
+        if (this.isClosed) return
+
+        this.comicEntries = comicEntries
+        this.comicTotalPages = comicEntries.length
+        this.currentPage = settings.get('remember')
+          ? Math.max(0, Math.min(this.comicTotalPages - 1, this.getSavedPosition()))
+          : 0
+        await this.loadComicPage(this.currentPage)
+      } catch (err: any) {
+        if (this.isClosed) return
+        this.runOnUiThread(() => this.showError(t('viewer.openFailed', { error: String(err?.message || err) })))
+      }
+    }, 0)
+  }
+
+  private loadPdfAsync(): void {
+    setTimeout(async () => {
+      try {
+        const doc = openPdfDocument(this.filePath)
+        if (this.isClosed) {
+          doc.close()
+          return
+        }
+        this.pdfDoc = doc
+        this.pdfPageCount = doc.getPageCount()
+        this.currentPage = settings.get('remember')
+          ? Math.max(0, Math.min(this.pdfPageCount - 1, this.getSavedPosition()))
+          : 0
+        await this.loadPdfPage(this.currentPage)
+      } catch (err: any) {
+        if (this.isClosed) return
+        const message = String(err?.message || err)
+        this.runOnUiThread(() => {
+          this.showError(t('viewer.openPdfError', { error: message }))
+          try {
+            inu.ui.dialog({
+              title: t('common.error'),
+              message: `${message}\n\n${t('common.openExternal')}`,
+              positive: t('common.ok'),
+              negative: t('common.cancel'),
+            }).then((result) => {
+              if (result === 'positive' && this.activity) {
+                openExternallySafe(this.activity, this.filePath, 'application/pdf')
+                this.dismiss()
+              }
+            })
+          } catch { }
+        })
+      }
+    }, 0)
+  }
+
+  private loadImageAsync(): void {
+    setTimeout(async () => {
+      try {
+        const dm = (this.activity.call('getResources') as JavaObject).call('getDisplayMetrics') as JavaObject
+        const w = Number(dm.getField('widthPixels')) || 1080
+        const h = Number(dm.getField('heightPixels')) || 1920
+        const decoded = await loadImageBitmapAsync(this.filePath, Math.min(2560, w * 2), Math.min(2560, h * 2))
+        if (this.isClosed) {
+          try { decoded.bitmap.call('recycle') } catch { }
+          return
+        }
+        this.runOnUiThread(() => this.onImageLoaded(decoded))
+      } catch (err: any) {
+        if (this.isClosed) return
+        this.runOnUiThread(() => this.showError(String(err?.message || err)))
+      }
+    }, 0)
+  }
+
+  private loadWebAsync(): void {
+    setTimeout(async () => {
+      try {
+        const currentTheme = THEMES[this.themeIndex]
+        const themeColors = {
+          bg: currentTheme.cssBg || '#09090d',
+          fg: currentTheme.cssFg || '#e0e0e0',
+          alt: currentTheme.cssAlt || '#181820',
+        }
+        const rawHtml = await buildHtmlDocumentAsync(this.filePath, this.format, this.fileExtension, themeColors)
+        const bundledHtml = this.format === 'web'
+          ? await bundleHtmlResources(rawHtml, { filePath: this.filePath, archiveContext: this.archiveContext })
+          : rawHtml
+
+        this.rawDocumentHtml = bundledHtml
+        if (this.isClosed) return
+
+        if (this.format === 'web') {
+          const report = inspectActiveContent(bundledHtml, this.fileExtension)
+          this.currentActiveContentReport = report
+
+          if (report.hasActiveContent && !this.isJsAllowedForCurrentDoc) {
+            this.runOnUiThread(() => {
+              if (this.isClosed) return
+              this.loadingView?.call('setVisibility', 8)
+              showActiveContentWarningDialog(this.activity, this.density, this.themeIndex, (decision: JsDecision) => {
+                if (decision === 'open_without_js') {
+                  this.isJsAllowedForCurrentDoc = false
+                  this.loadHtmlIntoWebView(sanitizeHtml(bundledHtml, { allowInlineScripts: false }), false)
+                } else if (decision === 'enable_js') {
+                  this.isJsAllowedForCurrentDoc = true
+                  this.loadHtmlIntoWebView(sanitizeHtml(bundledHtml, { allowInlineScripts: true }), true)
+                } else {
+                  this.dismiss()
+                }
+              })
+            })
+            return
+          }
+
+          const enableJs = this.isJsAllowedForCurrentDoc
+          this.runOnUiThread(() => this.loadHtmlIntoWebView(sanitizeHtml(bundledHtml, { allowInlineScripts: enableJs }), enableJs))
+        } else {
+          const isSpreadsheet = this.format === 'xlsx' || this.format === 'csv'
+            || (this.format === 'odf' && (this.fileExtension === 'ods' || this.fileExtension === 'ots'))
+          this.runOnUiThread(() => this.loadHtmlIntoWebView(rawHtml, isSpreadsheet))
+        }
+      } catch (err: any) {
+        if (this.isClosed) return
+        this.runOnUiThread(() => this.showError(t('viewer.loadDocError', { error: String(err?.message || err) })))
+      }
+    }, 0)
+  }
+
+  private loadArchiveAsync(desiredCharset?: string): void {
+    setTimeout(async () => {
+      try {
+        const enc = this.archiveBrowser?.archiveEncoding ?? 'auto'
+        const charset = desiredCharset || (enc === 'auto' ? undefined : enc)
+        const tree = loadArchiveTree(this.filePath, charset)
+        if (this.isClosed) return
+
+        if (this.archiveBrowser) {
+          this.archiveBrowser.archiveTree = tree
+          this.archiveBrowser.currentArchiveFolder = ''
+        }
+
+        this.runOnUiThread(() => {
+          if (this.isClosed) return
+          this.loadingView?.call('setVisibility', 8)
+          this.archiveBrowser?.renderCurrentFolder(this.getArchiveCallbacks())
+          this.updateSubtitle()
+        })
+      } catch (err: any) {
+        if (this.isClosed) return
+        const magic = sniffHeaderMagic(this.filePath)
+        if (!magic.isZip && magic.isXmlOrText) {
+          const { filePath, fileName, fileSize } = this
+          this.dismiss()
+          launchDocViewerAsync(filePath, fileName, 'text/plain', 'text', fileSize).catch(console.error)
+          return
+        }
+        this.runOnUiThread(() => this.showError(t('viewer.readArchiveCatalogError', { error: String(err?.message || err) })))
       }
     }, 0)
   }
@@ -727,12 +686,10 @@ export class DocViewer {
       this.applyFont()
     }
 
-    if (this.loadingView) this.loadingView.call('setVisibility', 8)
-
-    let startPage = 0
-    if (settings.get('remember')) {
-      startPage = Math.max(0, Math.min(this.pages.length - 1, this.getSavedPosition()))
-    }
+    this.loadingView?.call('setVisibility', 8)
+    const startPage = settings.get('remember')
+      ? Math.max(0, Math.min(this.pages.length - 1, this.getSavedPosition()))
+      : 0
     this.goToPage(startPage, false)
   }
 
@@ -747,8 +704,7 @@ export class DocViewer {
 
   private async loadPdfPage(pageIdx: number): Promise<void> {
     if (!this.pdfDoc || this.isClosed) return
-    const res = this.activity.call('getResources') as JavaObject
-    const dm = res.call('getDisplayMetrics') as JavaObject
+    const dm = (this.activity.call('getResources') as JavaObject).call('getDisplayMetrics') as JavaObject
     const w = Number(dm.getField('widthPixels')) || 1080
     const h = Number(dm.getField('heightPixels')) || 1920
 
@@ -764,7 +720,7 @@ export class DocViewer {
       }
 
       this.runOnUiThread(() => {
-        if (this.loadingView) this.loadingView.call('setVisibility', 8)
+        this.loadingView?.call('setVisibility', 8)
         this.displayImage(bmp)
         this.updateCounter()
         this.updateSubtitle()
@@ -780,15 +736,10 @@ export class DocViewer {
 
   private async loadComicPage(pageIdx: number): Promise<void> {
     if (this.isClosed || this.comicTotalPages <= 0 || pageIdx < 0 || pageIdx >= this.comicTotalPages) return
-
-    if (this.comicCancellationToken) {
-      this.comicCancellationToken.isCancelled = true
-      this.comicCancellationToken = null
-    }
+    if (this.comicCancellationToken) this.comicCancellationToken.isCancelled = true
 
     const token: CancellationToken = { isCancelled: false }
     this.comicCancellationToken = token
-
     const entry = this.comicEntries[pageIdx]
     if (!entry) return
 
@@ -797,7 +748,6 @@ export class DocViewer {
         cancellationToken: token,
         password: this.archivePassword,
       })
-
       if (token.isCancelled || this.isClosed) {
         result.lease.release().catch(() => { })
         return
@@ -805,12 +755,10 @@ export class DocViewer {
 
       const oldLease = this.comicPageLease
       this.comicPageLease = result.lease
-      if (oldLease) oldLease.release().catch(() => { })
+      oldLease?.release().catch(() => { })
 
       const lowerPath = entry.rawPath.toLowerCase()
-      const isJpeg = lowerPath.endsWith('.jpg') || lowerPath.endsWith('.jpeg')
-      const decoded = await loadImageBitmapAsync(result.targetPath, 2048, 2048, isJpeg)
-
+      const decoded = await loadImageBitmapAsync(result.targetPath, 2048, 2048, lowerPath.endsWith('.jpg') || lowerPath.endsWith('.jpeg'))
       if (token.isCancelled || this.isClosed) return
 
       this.currentPage = pageIdx
@@ -822,7 +770,7 @@ export class DocViewer {
 
       this.runOnUiThread(() => {
         if (token.isCancelled || this.isClosed) return
-        if (this.loadingView) this.loadingView.call('setVisibility', 8)
+        this.loadingView?.call('setVisibility', 8)
         this.displayImage(decoded.bitmap)
         this.updateCounter()
         this.updateSubtitle()
@@ -830,7 +778,6 @@ export class DocViewer {
       })
     } catch (err: any) {
       if (token.isCancelled || this.isClosed || err instanceof CancelledError) return
-
       if (err instanceof PasswordRequiredError || err instanceof InvalidPasswordError) {
         this.archivePassword = undefined
         const pwd = await promptArchivePassword()
@@ -839,13 +786,16 @@ export class DocViewer {
           return this.loadComicPage(pageIdx)
         }
       }
-
       this.runOnUiThread(() => inu.ui.toast(t('viewer.pageError', { page: pageIdx + 1, error: String(err?.message || err) })))
     }
   }
 
+  private getTotalPages(): number {
+    return this.isPdf ? this.pdfPageCount : this.isComic ? this.comicTotalPages : this.pages.length
+  }
+
   private goToPage(idx: number, animated = true): void {
-    const total = this.isPdf ? this.pdfPageCount : this.isComic ? this.comicTotalPages : this.pages.length
+    const total = this.getTotalPages()
     if (total <= 0) return
     const target = Math.max(0, Math.min(total - 1, idx))
 
@@ -854,7 +804,6 @@ export class DocViewer {
       this.loadPdfPage(target).catch(console.error)
       return
     }
-
     if (this.isComic) {
       if (target === this.currentPage && this.imageTransform?.srcBitmap) return
       this.loadComicPage(target).catch(console.error)
@@ -862,12 +811,9 @@ export class DocViewer {
     }
 
     this.currentPage = target
-    const text = this.pages[target] || ''
-
-    if (this.textView) this.textView.call('setText', text)
-    if (this.scrollView) this.scrollView.call(animated ? 'smoothScrollTo' : 'scrollTo', 0, 0)
-    if (this.horizontalScrollView) this.horizontalScrollView.call(animated ? 'smoothScrollTo' : 'scrollTo', 0, 0)
-
+    this.textView?.call('setText', this.pages[target] || '')
+    this.scrollView?.call(animated ? 'smoothScrollTo' : 'scrollTo', 0, 0)
+    this.horizontalScrollView?.call(animated ? 'smoothScrollTo' : 'scrollTo', 0, 0)
     this.updateCounter()
     this.updateSubtitle()
     this.savePosition()
@@ -875,15 +821,13 @@ export class DocViewer {
 
   private updateCounter(): void {
     if (!this.counterView) return
-    const total = this.isPdf ? this.pdfPageCount : this.isComic ? this.comicTotalPages : this.pages.length
+    const total = this.getTotalPages()
     if (total <= 1) {
       this.pager?.call('setVisibility', 8)
       return
     }
-
     this.pager?.call('setVisibility', 0)
     this.counterView.call('setText', `${this.currentPage + 1} / ${total}`)
-
     if (this.prevButton) {
       this.prevButton.call('setEnabled', this.currentPage > 0)
       this.prevButton.call('setAlpha', this.currentPage > 0 ? 1.0 : 0.3)
@@ -896,81 +840,32 @@ export class DocViewer {
 
   private updateSubtitle(): void {
     if (!this.subTitleView) return
-    const rot = this.imageTransform?.rotDeg ?? 0
-
-    if (this.isPdf) {
-      const parts: string[] = ['PDF']
-      if (this.pdfPageCount > 1) parts.push(`${t('viewer.pages')}: ${this.pdfPageCount}`)
-      if (rot !== 0) parts.push(`+${rot}°`)
-      parts.push(formatFileSize(this.fileSize))
-      this.subTitleView.call('setText', parts.join(' · '))
-      return
-    }
-
-    if (this.isComic) {
-      const parts: string[] = ['CBZ']
-      if (this.comicTotalPages > 1) parts.push(`${t('viewer.pages')}: ${this.comicTotalPages}`)
-      if (this.comicEntries[this.currentPage]) {
-        parts.push(this.comicEntries[this.currentPage].name || this.comicEntries[this.currentPage].rawPath)
-      }
-      if (rot !== 0) parts.push(`+${rot}°`)
-      parts.push(formatFileSize(this.fileSize))
-      this.subTitleView.call('setText', parts.join(' · '))
-      return
-    }
-
-    if (this.isImage) {
-      const parts: string[] = []
-      const rw = this.imageTransform?.rawWidth ?? 0
-      const rh = this.imageTransform?.rawHeight ?? 0
-      if (rw > 0 && rh > 0) {
-        const isRotated90 = (rot % 180) !== 0
-        parts.push(`${isRotated90 ? rh : rw} × ${isRotated90 ? rw : rh}`)
-      } else {
-        parts.push(getFormatLabel('image'))
-      }
-      if (rot !== 0) parts.push(`+${rot}°`)
-      parts.push(formatFileSize(this.fileSize))
-      this.subTitleView.call('setText', parts.join(' · '))
-      return
-    }
-
-    if (this.isWeb) {
-      const label = this.format === 'web'
-        ? getWebLabel(this.fileExtension)
-        : (getFormatLabel(this.format) || this.fileExtension.toUpperCase() || 'DOC')
-      this.subTitleView.call('setText', [label, formatFileSize(this.fileSize)].join(' · '))
-      return
-    }
-
-    if (this.isArchive) {
-      const tree = this.archiveBrowser?.archiveTree
-      if (tree) {
-        const parts = [
-          getArchiveLabel(this.fileExtension),
-          `${tree.totalFilesCount} ${t('archive.totalFiles').toLowerCase()}`,
-          formatFileSize(tree.totalUncompressedSize),
-        ]
-        if (tree.detectedEncoding) parts.push(tree.detectedEncoding)
-        this.subTitleView.call('setText', parts.join(' · '))
-      } else {
-        this.subTitleView.call('setText', `${getArchiveLabel(this.fileExtension)} · ${formatFileSize(this.fileSize)}`)
-      }
-      return
-    }
-
-    const parts = [getFormatLabel(this.format)]
-    if (this.pages.length > 1) parts.push(`${t('viewer.pages')}: ${this.pages.length}`)
-    parts.push(formatFileSize(this.fileSize))
-    this.subTitleView.call('setText', parts.join(' · '))
+    const text = computeViewerSubtitle({
+      format: this.format,
+      fileExtension: this.fileExtension,
+      fileSize: this.fileSize,
+      isPdf: this.isPdf,
+      isComic: this.isComic,
+      isImage: this.isImage,
+      isWeb: this.isWeb,
+      isArchive: this.isArchive,
+      rotDeg: this.imageTransform?.rotDeg ?? 0,
+      rawWidth: this.imageTransform?.rawWidth ?? 0,
+      rawHeight: this.imageTransform?.rawHeight ?? 0,
+      pdfPageCount: this.pdfPageCount,
+      comicTotalPages: this.comicTotalPages,
+      comicEntry: this.comicEntries[this.currentPage],
+      archiveTree: this.archiveBrowser?.archiveTree,
+      textPageCount: this.pages.length,
+    })
+    this.subTitleView.call('setText', text)
   }
 
   private savePosition(): void {
     if (!settings.get('remember')) return
     try {
-      const total = this.isPdf ? this.pdfPageCount : this.isComic ? this.comicTotalPages : this.pages.length
-      if (total <= 1) return
-      settings.saveReadingPosition(this.filePath, this.currentPage, total)
+      const total = this.getTotalPages()
+      if (total > 1) settings.saveReadingPosition(this.filePath, this.currentPage, total)
     } catch { }
   }
 
@@ -982,148 +877,34 @@ export class DocViewer {
     return 0
   }
 
-  private buildTopBar(root: JavaObject, statusBarHeight: number): void {
-    const act = this.activity
-    const LinearLayoutCls = inu.jvm.cls('android.widget.LinearLayout')
-    const LinearLayoutLayoutParamsCls = inu.jvm.cls('android.widget.LinearLayout$LayoutParams')
-    const FrameLayoutLayoutParamsCls = inu.jvm.cls('android.widget.FrameLayout$LayoutParams')
-    const TextViewCls = inu.jvm.cls('android.widget.TextView')
-    const GravityCls = inu.jvm.cls('android.view.Gravity')
-    const TruncateAtCls = inu.jvm.cls('android.text.TextUtils$TruncateAt')
-    const TypefaceCls = inu.jvm.cls('android.graphics.Typeface')
-
-    const bar = new LinearLayoutCls(act)
-    bar.call('setOrientation', 0)
-    bar.call('setGravity', GravityCls.getStaticField('CENTER_VERTICAL'))
-    bar.call('setBackground', createRoundedDrawable(THEMES[this.themeIndex].bar, 28, this.density))
-    bar.call('setPadding', dp(6, this.density), dp(6, this.density), dp(6, this.density), dp(6, this.density))
-    bar.call('setClickable', true)
-
-    const closeBtn = this.createButton('✕', 18, () => {
-      if (this.isArchive && this.archiveBrowser && this.archiveBrowser.currentArchiveFolder !== '') {
-        this.navigateArchiveUp()
-      } else {
-        this.dismiss()
-      }
-    })
-    this.topBarCloseBtn = closeBtn
-    bar.call('addView', closeBtn)
-
-    const titles = new LinearLayoutCls(act)
-    titles.call('setOrientation', 1)
-
-    const nameTv = new TextViewCls(act)
-    nameTv.call('setText', this.fileName)
-    nameTv.call('setTextColor', toColorInt(0xffffffff))
-    nameTv.call('setTextSize', 16.0)
-    nameTv.call('setTypeface', TypefaceCls.getStaticField('DEFAULT_BOLD'))
-    nameTv.call('setSingleLine', true)
-    nameTv.call('setEllipsize', TruncateAtCls.getStaticField('END'))
-
-    const subTv = new TextViewCls(act)
-    subTv.call('setTextColor', toColorInt(THEMES[this.themeIndex].sub))
-    subTv.call('setTextSize', 12.5)
-    subTv.call('setSingleLine', true)
-    this.subTitleView = subTv
-    this.updateSubtitle()
-
-    titles.call('addView', nameTv)
-    titles.call('addView', subTv)
-
-    const tlp = new LinearLayoutLayoutParamsCls(0, -2, 1.0)
-    tlp.call('setMargins', dp(12, this.density), 0, dp(8, this.density), 0)
-    bar.call('addView', titles, tlp)
-
-    bar.call('addView', this.createButton('•••', 13, () => this.showMenu()))
-
-    const blp = new FrameLayoutLayoutParamsCls(-1, -2, GravityCls.getStaticField('TOP'))
-    blp.call('setMargins', dp(12, this.density), statusBarHeight + dp(8, this.density), dp(12, this.density), 0)
-    this.topBar = bar
-    root.call('addView', bar, blp)
-  }
-
-  private buildBottomPager(root: JavaObject, navBarHeight: number): void {
-    const act = this.activity
-    const LinearLayoutCls = inu.jvm.cls('android.widget.LinearLayout')
-    const FrameLayoutLayoutParamsCls = inu.jvm.cls('android.widget.FrameLayout$LayoutParams')
-    const TextViewCls = inu.jvm.cls('android.widget.TextView')
-    const GravityCls = inu.jvm.cls('android.view.Gravity')
-    const TypefaceCls = inu.jvm.cls('android.graphics.Typeface')
-
-    const box = new LinearLayoutCls(act)
-    box.call('setOrientation', 0)
-    box.call('setGravity', GravityCls.getStaticField('CENTER'))
-    box.call('setBackground', createRoundedDrawable(THEMES[this.themeIndex].bar, 28, this.density))
-    box.call('setPadding', dp(8, this.density), dp(6, this.density), dp(8, this.density), dp(6, this.density))
-    box.call('setClickable', true)
-
-    this.prevButton = this.createButton('‹', 22, () => this.goToPage(this.currentPage - 1))
-    box.call('addView', this.prevButton)
-
-    const counter = new TextViewCls(act)
-    counter.call('setText', '—')
-    counter.call('setTextColor', toColorInt(THEMES[this.themeIndex].sub))
-    counter.call('setTextSize', 14.0)
-    counter.call('setTypeface', TypefaceCls.getStaticField('DEFAULT_BOLD'))
-    counter.call('setGravity', GravityCls.getStaticField('CENTER'))
-    counter.call('setPadding', dp(16, this.density), 0, dp(16, this.density), 0)
-    counter.call('setClickable', true)
-    counter.call('setFocusable', true)
-
-    this.registeredListeners.push(registerClick(counter, () => this.showJumpDialog()))
-    this.counterView = counter
-    box.call('addView', counter)
-
-    this.nextButton = this.createButton('›', 22, () => this.goToPage(this.currentPage + 1))
-    box.call('addView', this.nextButton)
-
-    const blp = new FrameLayoutLayoutParamsCls(-2, -2, GravityCls.getStaticField('BOTTOM') | GravityCls.getStaticField('CENTER_HORIZONTAL'))
-    blp.call('setMargins', dp(16, this.density), 0, dp(16, this.density), navBarHeight + dp(12, this.density))
-    this.bottomBox = box
-    this.pager = box
-    root.call('addView', box, blp)
-    this.updateCounter()
-  }
-
   private attachTextView(): void {
     if (!this.rootView || !this.textView) return
-    const act = this.activity
     const FrameLayoutLayoutParamsCls = inu.jvm.cls('android.widget.FrameLayout$LayoutParams')
-    const ScrollViewCls = inu.jvm.cls('android.widget.ScrollView')
-    const HorizontalScrollViewCls = inu.jvm.cls('android.widget.HorizontalScrollView')
 
-    if (this.scrollView) {
+    for (const view of [this.scrollView, this.horizontalScrollView]) {
+      if (!view) continue
       try {
-        this.scrollView.call('removeAllViews')
-        this.rootView.call('removeView', this.scrollView)
+        view.call('removeAllViews')
+        this.rootView.call('removeView', view)
       } catch { }
-      this.scrollView = null
     }
+    this.scrollView = null
+    this.horizontalScrollView = null
 
-    if (this.horizontalScrollView) {
-      try {
-        this.horizontalScrollView.call('removeAllViews')
-        this.rootView.call('removeView', this.horizontalScrollView)
-      } catch { }
-      this.horizontalScrollView = null
-    }
-
-    const sv = new ScrollViewCls(act)
+    const sv = new (inu.jvm.cls('android.widget.ScrollView'))(this.activity)
     sv.call('setVerticalScrollBarEnabled', true)
 
     if (this.isWrapEnabled) {
       sv.call('addView', this.textView, new FrameLayoutLayoutParamsCls(-1, -2))
-      this.scrollView = sv
-      this.rootView.call('addView', sv, 0, new FrameLayoutLayoutParamsCls(-1, -1))
     } else {
-      const hsv = new HorizontalScrollViewCls(act)
+      const hsv = new (inu.jvm.cls('android.widget.HorizontalScrollView'))(this.activity)
       hsv.call('setHorizontalScrollBarEnabled', true)
       hsv.call('addView', this.textView, new FrameLayoutLayoutParamsCls(-2, -2))
       sv.call('addView', hsv, new FrameLayoutLayoutParamsCls(-2, -2))
-      this.scrollView = sv
       this.horizontalScrollView = hsv
-      this.rootView.call('addView', sv, 0, new FrameLayoutLayoutParamsCls(-1, -1))
     }
+    this.scrollView = sv
+    this.rootView.call('addView', sv, 0, new FrameLayoutLayoutParamsCls(-1, -1))
   }
 
   private applyTheme(): void {
@@ -1131,11 +912,11 @@ export class DocViewer {
     if (this.rootView && !this.isImage && !this.isPdf && !this.isComic) {
       this.rootView.call('setBackgroundColor', toColorInt(theme.bg))
     }
-    if (this.textView) this.textView.call('setTextColor', toColorInt(theme.fg))
-    if (this.topBar) this.topBar.call('setBackground', createRoundedDrawable(theme.bar, 28, this.density))
-    if (this.subTitleView) this.subTitleView.call('setTextColor', toColorInt(theme.sub))
-    if (this.bottomBox) this.bottomBox.call('setBackground', createRoundedDrawable(theme.bar, 28, this.density))
-    if (this.counterView) this.counterView.call('setTextColor', toColorInt(theme.sub))
+    this.textView?.call('setTextColor', toColorInt(theme.fg))
+    this.topBar?.call('setBackground', createRoundedDrawable(theme.bar, 28, this.density))
+    this.subTitleView?.call('setTextColor', toColorInt(theme.sub))
+    this.bottomBox?.call('setBackground', createRoundedDrawable(theme.bar, 28, this.density))
+    this.counterView?.call('setTextColor', toColorInt(theme.sub))
     if (this.archiveBrowser) {
       this.archiveBrowser.setThemeIndex(this.themeIndex)
       this.archiveBrowser.renderCurrentFolder(this.getArchiveCallbacks())
@@ -1150,7 +931,6 @@ export class DocViewer {
       : this.fontIndex === 2
         ? TypefaceCls.getStaticField('MONOSPACE')
         : TypefaceCls.getStaticField('SANS_SERIF')
-
     this.textView.call('setTypeface', tf as JavaObject)
     this.textView.call('setTextSize', this.fontSize)
   }
@@ -1166,70 +946,26 @@ export class DocViewer {
   }
 
   private onKey(keyCode: number, event: JavaObject): boolean {
-    if (this.isArchive && keyCode === 4) {
-      const action = Number(event.call('getAction'))
-      if (this.archiveBrowser && this.archiveBrowser.currentArchiveFolder !== '') {
-        if (action === 1) this.navigateArchiveUp()
-        return true
-      }
-    }
-
-    if (keyCode !== 24 && keyCode !== 25) return false
-    if (!settings.get('volume')) return false
-
-    if (Number(event.call('getAction')) === 0) {
-      const step = keyCode === 25 ? 1 : -1
-      if (this.isPdf || this.isComic) {
-        this.goToPage(this.currentPage + step)
-      } else {
-        this.volumeScroll(step)
-      }
+    if (this.isArchive && keyCode === 4 && this.archiveBrowser && this.archiveBrowser.currentArchiveFolder !== '') {
+      if (Number(event.call('getAction')) === 1) this.archiveBrowser.navigateUp(this.getArchiveCallbacks())
       return true
     }
-    return false
-  }
 
-  private volumeScroll(direction: number): void {
-    if (!this.scrollView) return
-    const height = Number(this.scrollView.call('getHeight')) || 1000
-    if (this.pages.length <= 1) {
-      this.scrollView.call('smoothScrollBy', 0, Math.round(direction * height * 0.85))
-    } else {
-      const target = this.currentPage + direction
-      if (target >= 0 && target < this.pages.length) {
-        this.goToPage(target)
+    if ((keyCode !== 24 && keyCode !== 25) || !settings.get('volume')) return false
+    if (Number(event.call('getAction')) !== 0) return false
+
+    const step = keyCode === 25 ? 1 : -1
+    if (this.isPdf || this.isComic) {
+      this.goToPage(this.currentPage + step)
+    } else if (this.scrollView) {
+      if (this.pages.length <= 1) {
+        const height = Number(this.scrollView.call('getHeight')) || 1000
+        this.scrollView.call('smoothScrollBy', 0, Math.round(step * height * 0.85))
+      } else {
+        this.goToPage(this.currentPage + step)
       }
     }
-  }
-
-  private createButton(text: string, sizeSp: number, onClick: () => void, wDp = 48, hDp = 48): JavaObject {
-    const act = this.activity
-    const TextViewCls = inu.jvm.cls('android.widget.TextView')
-    const LinearLayoutLayoutParamsCls = inu.jvm.cls('android.widget.LinearLayout$LayoutParams')
-    const GravityCls = inu.jvm.cls('android.view.Gravity')
-
-    const tv = new TextViewCls(act)
-    tv.call('setText', text)
-    tv.call('setTextSize', sizeSp)
-    tv.call('setTextColor', toColorInt(0xffffffff))
-    tv.call('setGravity', GravityCls.getStaticField('CENTER'))
-    tv.call('setBackground', createRoundedDrawable(THEMES[this.themeIndex].btn, hDp / 2, this.density))
-    tv.call('setLayoutParams', new LinearLayoutLayoutParamsCls(dp(wDp, this.density), dp(hDp, this.density)))
-    tv.call('setClickable', true)
-    tv.call('setFocusable', true)
-
-    this.registeredListeners.push(
-      registerClick(tv, () => {
-        this.runOnUiThread(() => {
-          try {
-            onClick()
-          } catch (err) {
-            console.error('[DocViewer] button onClick error:', err)
-          }
-        })
-      })
-    )
-    return tv
+    return true
   }
 
   private viewSize(): { w: number; h: number } {
@@ -1239,14 +975,11 @@ export class DocViewer {
       if (rw > 0 && rh > 0) return { w: rw, h: rh }
     }
     const dm = (this.activity.call('getResources') as JavaObject).call('getDisplayMetrics') as JavaObject
-    return {
-      w: Number(dm.getField('widthPixels')) || 1080,
-      h: Number(dm.getField('heightPixels')) || 1920,
-    }
+    return { w: Number(dm.getField('widthPixels')) || 1080, h: Number(dm.getField('heightPixels')) || 1920 }
   }
 
   private onImageLoaded(decoded: DecodedImage): void {
-    if (this.loadingView) this.loadingView.call('setVisibility', 8)
+    this.loadingView?.call('setVisibility', 8)
     if (this.imageTransform) {
       this.imageTransform.srcBitmap = decoded.bitmap
       this.imageTransform.rawWidth = decoded.width
@@ -1260,273 +993,128 @@ export class DocViewer {
     this.imageTransform?.displayImage(src, this.imageView!, () => this.viewSize())
   }
 
-  private toggleColorInversion(): void {
-    if (this.imageTransform && this.imageView) {
-      this.imageTransform.toggleInvert(this.imageView)
-      this.isInverted = this.imageTransform.isInverted
-    }
-  }
-
-  private showImageMenu(): void {
-    this.showActionListDialog(t('common.options'), [
-      {
-        label: t('viewer.invertColors'),
-        value: this.imageTransform?.isInverted ? t('common.yes') : t('common.no'),
-        action: () => this.toggleColorInversion(),
-      },
-      {
-        label: t('viewer.resetScale'),
-        action: () => {
-          const s = this.viewSize()
-          this.imageTransform?.resetImage(this.imageView, s.w, s.h)
-        },
-      },
-      { label: t('common.fileInfo'), action: () => this.showImageInfo() },
-      { label: t('common.openExternal'), action: () => openExternallySafe(this.activity, this.filePath, this.mimeType) },
-    ])
-  }
-
-  private showImageInfo(): void {
-    showFileInfoDialog(
-      this.activity,
-      {
-        fileName: this.fileName,
-        filePath: this.filePath,
-        formatLabel: getFormatLabel(this.format),
-        fileSize: this.fileSize,
-        mimeType: this.mimeType,
-      },
-      this.density,
-      this.themeIndex
-    )
-  }
-
-  private showPdfMenu(): void {
-    this.showActionListDialog(t('common.options'), [
-      { label: t('viewer.goToPage'), action: () => this.showJumpDialog() },
-      {
-        label: t('viewer.invertColors'),
-        value: this.imageTransform?.isInverted ? t('common.yes') : t('common.no'),
-        action: () => this.toggleColorInversion(),
-      },
-      {
-        label: t('viewer.resetScale'),
-        action: () => {
-          const s = this.viewSize()
-          this.imageTransform?.resetImage(this.imageView, s.w, s.h)
-        },
-      },
-      { label: t('common.fileInfo'), action: () => this.showPdfFileInfo() },
-      { label: t('common.openExternal'), action: () => openExternallySafe(this.activity, this.filePath, this.mimeType || 'application/pdf') },
-    ])
-  }
-
-  private showPdfFileInfo(): void {
-    showFileInfoDialog(
-      this.activity,
-      {
-        fileName: this.fileName,
-        filePath: this.filePath,
-        formatLabel: getFormatLabel(this.format),
-        fileSize: this.fileSize,
-        mimeType: this.mimeType,
-        pageCount: this.pdfPageCount,
-      },
-      this.density,
-      this.themeIndex
-    )
-  }
-
-  private showComicMenu(): void {
-    this.showActionListDialog(t('common.options'), [
-      { label: t('viewer.goToPage'), action: () => this.showJumpDialog() },
-      {
-        label: t('viewer.invertColors'),
-        value: this.imageTransform?.isInverted ? t('common.yes') : t('common.no'),
-        action: () => this.toggleColorInversion(),
-      },
-      {
-        label: t('viewer.resetScale'),
-        action: () => {
-          const s = this.viewSize()
-          this.imageTransform?.resetImage(this.imageView, s.w, s.h)
-        },
-      },
-      { label: t('common.fileInfo'), action: () => this.showComicFileInfo() },
-      { label: t('common.openExternal'), action: () => openExternallySafe(this.activity, this.filePath, this.mimeType || 'application/vnd.comicbook+zip') },
-    ])
-  }
-
-  private showComicFileInfo(): void {
-    showFileInfoDialog(
-      this.activity,
-      {
-        fileName: this.fileName,
-        filePath: this.filePath,
-        formatLabel: getFormatLabel(this.format),
-        fileSize: this.fileSize,
-        mimeType: this.mimeType,
-        pageCount: this.comicTotalPages,
-      },
-      this.density,
-      this.themeIndex
-    )
-  }
-
   private loadHtmlIntoWebView(html: string, enableJs: boolean): void {
     if (this.isClosed || !this.webController) return
-    if (this.loadingView) this.loadingView.call('setVisibility', 8)
-    try {
-      this.webController.loadHtml(html, enableJs)
-    } catch (err) {
-      console.error('[DocViewer] loadHtmlIntoWebView error:', err)
-    }
-  }
-
-  private zoomWeb(delta: number): void {
-    if (!this.webController) return
-    if (delta > 0) this.webController.zoomIn()
-    else this.webController.zoomOut()
-  }
-
-  private showWebMenu(): void {
-    const items: ActionDialogItem[] = []
-
-    if (this.format === 'web' && this.currentActiveContentReport?.hasActiveContent) {
-      items.push({
-        label: this.isJsAllowedForCurrentDoc ? t('security.openWithoutJs') : t('security.enableJs'),
-        value: this.isJsAllowedForCurrentDoc ? t('common.enabled') : t('common.disabled'),
-        action: () => {
-          this.isJsAllowedForCurrentDoc = !this.isJsAllowedForCurrentDoc
-          if (this.rawDocumentHtml) {
-            const safeHtml = sanitizeHtml(this.rawDocumentHtml, { allowInlineScripts: this.isJsAllowedForCurrentDoc })
-            this.loadHtmlIntoWebView(safeHtml, this.isJsAllowedForCurrentDoc)
-          }
-        },
-      })
-    }
-
-    items.push(
-      { label: `${t('viewer.fontSizeLarger')} (${this.webController?.webZoom ?? 100}%)`, action: () => this.zoomWeb(20) },
-      { label: `${t('viewer.fontSizeSmaller')} (${this.webController?.webZoom ?? 100}%)`, action: () => this.zoomWeb(-20) },
-      { label: t('viewer.theme'), value: THEMES[this.themeIndex]?.name || '', action: () => this.showThemeDialog() },
-      { label: t('common.fileInfo'), action: () => this.showFileInfo() },
-      { label: t('common.openExternal'), action: () => openExternallySafe(this.activity, this.filePath, this.mimeType) }
-    )
-    this.showActionListDialog(t('common.options'), items)
+    this.loadingView?.call('setVisibility', 8)
+    try { this.webController.loadHtml(html, enableJs) } catch (err) { console.error('[DocViewer] loadHtmlIntoWebView error:', err) }
   }
 
   private showMenu(): void {
-    if (this.isImage) return this.showImageMenu()
-    if (this.isPdf) return this.showPdfMenu()
-    if (this.isComic) return this.showComicMenu()
-    if (this.isWeb) return this.showWebMenu()
-    if (this.isArchive) return this.showArchiveMenu()
-
-    const items: ActionDialogItem[] = []
-
-    if (this.pages.length > 1) {
-      items.push({
-        label: t('viewer.goToPage'),
-        value: `${this.currentPage + 1} / ${this.pages.length}`,
-        action: () => this.showJumpDialog(),
+    if (this.isImage || this.isPdf || this.isComic) {
+      const fallbackMime = this.isPdf ? 'application/pdf' : this.isComic ? 'application/vnd.comicbook+zip' : ''
+      const items = buildVisualMenuItems({
+        paginated: this.isPdf || this.isComic,
+        isInverted: Boolean(this.imageTransform?.isInverted),
+        onJump: () => this.showJumpDialog(),
+        onToggleInvert: () => {
+          if (this.imageTransform && this.imageView) {
+            this.imageTransform.toggleInvert(this.imageView)
+            this.isInverted = this.imageTransform.isInverted
+          }
+        },
+        onResetScale: () => {
+          const s = this.viewSize()
+          this.imageTransform?.resetImage(this.imageView, s.w, s.h)
+        },
+        onFileInfo: () => this.showFileInfo(),
+        onOpenExternal: () => openExternallySafe(this.activity, this.filePath, this.mimeType || fallbackMime),
       })
-      items.push({ label: t('viewer.toStart'), action: () => this.runOnUiThread(() => this.goToPage(0)) })
-      items.push({ label: t('viewer.toEnd'), action: () => this.runOnUiThread(() => this.goToPage(this.pages.length - 1)) })
+      return this.showActionList(t('common.options'), items)
     }
 
-    items.push({
-      label: t('viewer.font'),
-      value: getFontNames()[this.fontIndex] || getFontNames()[0],
-      action: () => this.showFontDialog(),
-    })
+    if (this.isWeb) {
+      const items = buildWebMenuItems({
+        hasActiveContent: Boolean(this.format === 'web' && this.currentActiveContentReport?.hasActiveContent),
+        isJsAllowed: this.isJsAllowedForCurrentDoc,
+        webZoom: this.webController?.webZoom ?? 100,
+        themeIndex: this.themeIndex,
+        onToggleJs: () => {
+          this.isJsAllowedForCurrentDoc = !this.isJsAllowedForCurrentDoc
+          if (this.rawDocumentHtml) {
+            this.loadHtmlIntoWebView(sanitizeHtml(this.rawDocumentHtml, { allowInlineScripts: this.isJsAllowedForCurrentDoc }), this.isJsAllowedForCurrentDoc)
+          }
+        },
+        onZoomIn: () => this.webController?.zoomIn(),
+        onZoomOut: () => this.webController?.zoomOut(),
+        onTheme: () => this.showThemePicker(),
+        onFileInfo: () => this.showFileInfo(),
+        onOpenExternal: () => openExternallySafe(this.activity, this.filePath, this.mimeType),
+      })
+      return this.showActionList(t('common.options'), items)
+    }
 
-    items.push({
-      label: t('viewer.fontSizeLarger'),
-      value: `${Math.round(this.fontSize)} sp`,
-      action: () => {
+    if (this.isArchive) {
+      const items = buildArchiveMenuItems({
+        archiveEncoding: this.archiveBrowser?.archiveEncoding || 'auto',
+        themeIndex: this.themeIndex,
+        onEncoding: () => this.showArchiveEncodingPicker(),
+        onTheme: () => this.showThemePicker(),
+        onArchiveInfo: () => {
+          if (!this.archiveBrowser?.archiveTree) return
+          showArchiveInfoDialog(this.activity, this.archiveBrowser.archiveTree, getArchiveLabel(this.fileExtension), this.fileName, this.filePath, this.fileSize, this.density, this.themeIndex)
+        },
+        onOpenExternal: () => openExternallySafe(this.activity, this.filePath, this.mimeType),
+      })
+      return this.showActionList(t('archive.options'), items)
+    }
+
+    const items = buildTextMenuItems({
+      pageCount: this.pages.length,
+      currentPage: this.currentPage,
+      fontIndex: this.fontIndex,
+      fontSize: this.fontSize,
+      isWrapEnabled: this.isWrapEnabled,
+      themeIndex: this.themeIndex,
+      currentEncoding: this.currentEncoding,
+      onJump: () => this.showJumpDialog(),
+      onStart: () => this.runOnUiThread(() => this.goToPage(0)),
+      onEnd: () => this.runOnUiThread(() => this.goToPage(this.pages.length - 1)),
+      onFont: () => showFontDialog(this.activity, this.fontIndex, this.density, this.themeIndex, (idx) => {
+        this.fontIndex = idx
+        settings.set('font', idx)
+        this.runOnUiThread(() => this.applyFont())
+      }),
+      onFontLarger: () => {
         this.fontSize = Math.min(34.0, this.fontSize + 1.0)
         settings.set('text_size', this.fontSize)
         this.runOnUiThread(() => this.applyFont())
       },
-    })
-
-    items.push({
-      label: t('viewer.fontSizeSmaller'),
-      value: `${Math.round(this.fontSize)} sp`,
-      action: () => {
+      onFontSmaller: () => {
         this.fontSize = Math.max(8.0, this.fontSize - 1.0)
         settings.set('text_size', this.fontSize)
         this.runOnUiThread(() => this.applyFont())
       },
-    })
-
-    items.push({
-      label: t('viewer.wordWrap'),
-      value: this.isWrapEnabled ? t('common.enabled') : t('common.disabled'),
-      action: () => {
+      onToggleWrap: () => {
         this.isWrapEnabled = !this.isWrapEnabled
         settings.set('wrap', this.isWrapEnabled)
         this.runOnUiThread(() => this.attachTextView())
       },
-    })
-
-    items.push({
-      label: t('viewer.theme'),
-      value: THEMES[this.themeIndex].name,
-      action: () => this.showThemeDialog(),
-    })
-
-    items.push({
-      label: t('viewer.encoding'),
-      value: this.currentEncoding,
-      action: () => this.showEncodingDialog(),
-    })
-
-    items.push({
-      label: t('viewer.copyPage'),
-      action: async () => {
+      onTheme: () => this.showThemePicker(),
+      onEncoding: () => showEncodingDialog(this.activity, this.currentEncoding, this.density, this.themeIndex, (charset) => {
+        this.currentEncoding = charset || 'UTF-8'
+        this.startBackgroundLoad(charset || undefined)
+      }),
+      onCopyPage: async () => {
         try {
           await inu.clipboard.write(this.pages[this.currentPage] || '')
           inu.ui.toast(t('viewer.pageCopied'))
-        } catch (err) {
-          console.error('[DocViewer] Copy page error:', err)
-        }
+        } catch (err) { console.error('[DocViewer] Copy page error:', err) }
       },
-    })
-
-    items.push({
-      label: t('viewer.copyAll'),
-      action: async () => {
+      onCopyAll: async () => {
         try {
           const text = this.pages.join('')
-          if (text.length > 900000) {
-            inu.ui.toast(t('viewer.textTooLarge'))
-            return
-          }
+          if (text.length > 900000) return inu.ui.toast(t('viewer.textTooLarge'))
           await inu.clipboard.write(text)
           inu.ui.toast(t('viewer.allTextCopied'))
-        } catch (err) {
-          console.error('[DocViewer] Copy all error:', err)
-        }
+        } catch (err) { console.error('[DocViewer] Copy all error:', err) }
       },
+      onFileInfo: () => this.showFileInfo(),
+      onOpenExternal: () => openExternallySafe(this.activity, this.filePath, this.mimeType),
     })
-
-    items.push({ label: t('common.fileInfo'), action: () => this.showFileInfo() })
-    items.push({ label: t('common.openExternal'), action: () => openExternallySafe(this.activity, this.filePath, this.mimeType) })
-
-    this.showActionListDialog(t('common.options'), items)
+    this.showActionList(t('common.options'), items)
   }
 
-  private showFontDialog(): void {
-    showFontDialog(this.activity, this.fontIndex, this.density, this.themeIndex, (idx) => {
-      this.fontIndex = idx
-      settings.set('font', idx)
-      this.runOnUiThread(() => this.applyFont())
-    })
-  }
-
-  private showThemeDialog(): void {
+  private showThemePicker(): void {
     showThemeDialog(this.activity, this.themeIndex, this.density, this.themeIndex, (idx) => {
       this.themeIndex = idx
       settings.set('theme', idx)
@@ -1537,31 +1125,30 @@ export class DocViewer {
     })
   }
 
-  private showEncodingDialog(): void {
-    showEncodingDialog(this.activity, this.currentEncoding, this.density, this.themeIndex, (charset) => {
-      this.currentEncoding = charset || 'UTF-8'
-      this.startBackgroundLoad(charset || undefined)
-    })
+  private showArchiveEncodingPicker(): void {
+    const encodings = ['auto', 'cp866', 'cp1251', 'cp1252', 'utf-8']
+    const items = encodings.map((enc) => ({
+      label: enc.toUpperCase(),
+      value: (this.archiveBrowser?.archiveEncoding || 'auto') === enc ? '✓' : undefined,
+      action: () => {
+        if (this.archiveBrowser) this.archiveBrowser.archiveEncoding = enc
+        inu.ui.toast(t('archive.reloading'))
+        this.startBackgroundLoad(enc)
+      },
+    }))
+    this.showActionList(t('archive.encoding'), items)
   }
 
   private showFileInfo(): void {
-    const formatLabel = this.format === 'web'
-      ? getWebLabel(this.fileExtension)
-      : this.isComic
-        ? 'CBZ'
-        : this.format === 'archive'
-          ? getArchiveLabel(this.fileExtension)
-          : (getFormatLabel(this.format) || this.fileExtension.toUpperCase() || this.format.toUpperCase())
-
     showFileInfoDialog(
       this.activity,
       {
         fileName: this.fileName,
         filePath: this.filePath,
-        formatLabel,
+        formatLabel: resolveFormatDisplayLabel(this.format, this.fileExtension, this.isComic),
         fileSize: this.fileSize,
         mimeType: this.mimeType,
-        pageCount: this.pages.length,
+        pageCount: this.getTotalPages(),
       },
       this.density,
       this.themeIndex
@@ -1569,34 +1156,23 @@ export class DocViewer {
   }
 
   private showJumpDialog(): void {
-    const total = this.isPdf ? this.pdfPageCount : this.isComic ? this.comicTotalPages : this.pages.length
+    const total = this.getTotalPages()
     if (total <= 1) return
     showJumpToPageDialog(this.activity, total, this.currentPage, (target) => this.goToPage(target), {
-      themeIndex: this.themeIndex,
-      density: this.density,
       isClosed: () => this.isClosed,
     })
   }
 
-  private showActionListDialog(title: string, items: ActionDialogItem[], message?: string, onCancel?: () => void): void {
+  private showActionList(title: string, items: ActionDialogItem[]): void {
     if (this.currentMenuDialog) {
-      try {
-        this.currentMenuDialog.call('dismiss')
-      } catch { }
+      try { this.currentMenuDialog.call('dismiss') } catch { }
       this.currentMenuDialog = null
     }
-
     this.currentMenuDialog = showActionListDialog(this.activity, title, items, {
       themeIndex: this.themeIndex,
       density: this.density,
-      message,
-      onCancel,
       isClosed: () => this.isClosed,
     })
-  }
-
-  private showJsConfirmationDialog(onDecision: (decision: JsDecision) => void): void {
-    showActiveContentWarningDialog(this.activity, this.density, this.themeIndex, onDecision)
   }
 
   private getArchiveCallbacks(): ArchiveBrowserCallbacks {
@@ -1619,9 +1195,7 @@ export class DocViewer {
         this.heldExternalLeases.push(lease)
         this.runOnUiThread(() => openExternallySafe(this.activity, filePath, mimeType))
       },
-      onShowEntryInfo: (fileItem) => {
-        showArchiveEntryInfoDialog(this.activity, fileItem, this.density, this.themeIndex)
-      },
+      onShowEntryInfo: (fileItem) => showArchiveEntryInfoDialog(this.activity, fileItem, this.density, this.themeIndex),
       onUpdateSubtitle: () => this.updateSubtitle(),
       isClosed: () => this.isClosed,
     }
@@ -1633,60 +1207,6 @@ export class DocViewer {
     }
     this.archiveBrowser.setTopBarCloseBtn(this.topBarCloseBtn)
     this.archiveBrowser.buildArchiveLayout(root, statusBarHeight, navBarHeight)
-  }
-
-  private renderArchiveCurrentFolder(): void {
-    this.archiveBrowser?.renderCurrentFolder(this.getArchiveCallbacks())
-  }
-
-  private navigateArchiveUp(): boolean {
-    return this.archiveBrowser ? this.archiveBrowser.navigateUp(this.getArchiveCallbacks()) : false
-  }
-
-  private showArchiveMenu(): void {
-    const items: ActionDialogItem[] = [
-      {
-        label: t('archive.encoding'),
-        value: this.archiveBrowser?.archiveEncoding?.toUpperCase() || 'AUTO',
-        action: () => this.showArchiveEncodingDialog(),
-      },
-      {
-        label: t('viewer.theme'),
-        value: THEMES[this.themeIndex]?.name || '',
-        action: () => this.showThemeDialog(),
-      },
-      { label: t('archive.infoTitle'), action: () => this.showArchiveInfoDialog() },
-      { label: t('common.openExternal'), action: () => openExternallySafe(this.activity, this.filePath, this.mimeType) },
-    ]
-    this.showActionListDialog(t('archive.options'), items)
-  }
-
-  private showArchiveEncodingDialog(): void {
-    const encodings = ['auto', 'cp866', 'cp1251', 'cp1252', 'utf-8']
-    const items = encodings.map((enc) => ({
-      label: enc.toUpperCase(),
-      value: (this.archiveBrowser?.archiveEncoding || 'auto') === enc ? '✓' : undefined,
-      action: () => {
-        if (this.archiveBrowser) this.archiveBrowser.archiveEncoding = enc
-        inu.ui.toast(t('archive.reloading'))
-        this.startBackgroundLoad(enc)
-      },
-    }))
-    this.showActionListDialog(t('archive.encoding'), items)
-  }
-
-  private showArchiveInfoDialog(): void {
-    if (!this.archiveBrowser?.archiveTree) return
-    showArchiveInfoDialog(
-      this.activity,
-      this.archiveBrowser.archiveTree,
-      getArchiveLabel(this.fileExtension),
-      this.fileName,
-      this.filePath,
-      this.fileSize,
-      this.density,
-      this.themeIndex
-    )
   }
 }
 
@@ -1704,9 +1224,7 @@ export async function launchDocViewerAsync(
       throw new Error('Activity is unavailable or finishing')
     }
 
-    try {
-      closeAllViewers()
-    } catch { }
+    try { closeAllViewers() } catch { }
 
     const currentAct = activity
     let targetFormat = format
@@ -1720,32 +1238,25 @@ export async function launchDocViewerAsync(
       }
     } else if (format === 'doc') {
       const magic = sniffHeaderMagic(filePath)
-      if (magic.isRtf) {
-        targetFormat = 'rtf'
-      }
+      if (magic.isRtf) targetFormat = 'rtf'
     }
 
     const viewer = new DocViewer(currentAct, filePath, fileName, targetMime, targetFormat, fileSize)
-
     currentAct.call(
       'runOnUiThread',
       inu.jvm.runnable(() => {
         try {
-          if (viewer.isClosedState) return
-          viewer.show()
+          if (!viewer.isClosedState) viewer.show()
         } catch (showErr: any) {
           console.error('[DocViewer] viewer.show() failed on UI thread:', showErr)
           inu.ui.toast(t('viewer.openFailed', { error: showErr?.message || showErr }))
-          try {
-            openExternallySafe(currentAct, filePath, mimeType)
-          } catch { }
+          try { openExternallySafe(currentAct, filePath, mimeType) } catch { }
         }
       })
     )
   } catch (err: any) {
     console.error('[DocViewer] Deferred viewer launch failed:', err)
     inu.ui.toast(t('viewer.openFailed', { error: String(err?.message || err) }))
-
     try {
       const act = activity || inu.android.getCurrentActivity()
       if (act) openExternallySafe(act, filePath, mimeType)

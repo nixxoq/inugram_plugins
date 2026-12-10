@@ -1,16 +1,10 @@
-import { XMLParser } from 'fast-xml-parser'
+import { createXmlParser } from '../utils/xml.js'
 import type { PaginatedDoc } from '../types.js'
 import { paginate } from '../viewer/text/textReader.js'
 import { joinBlocks } from '../utils/tableFormatter.js'
 import { t } from '../i18n/index.js'
 
-const xmlParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  processEntities: false,
-  removeNSPrefix: true,
-  trimValues: false,
-})
+const xmlParser = createXmlParser({ processEntities: false })
 
 function fb2Inline(node: any): string {
   if (!node) return ''

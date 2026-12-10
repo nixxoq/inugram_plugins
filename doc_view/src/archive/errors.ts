@@ -33,20 +33,6 @@ export class ZipBombError extends Error {
   }
 }
 
-export class IndeterminateFilePresenceError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'IndeterminateFilePresenceError'
-  }
-}
-
-export class PublishError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'PublishError'
-  }
-}
-
 export class CancelledError extends Error {
   constructor(message: string) {
     super(message)

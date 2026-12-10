@@ -1,4 +1,4 @@
-import { XMLParser } from 'fast-xml-parser'
+import { createXmlParser } from '../utils/xml.js'
 import { readZipEntryText } from '../archive/zip/helper.js'
 import { evaluateFormula, type FormulaCell } from './formula.js'
 import { formatCellValue } from './numberFormat.js'
@@ -12,12 +12,7 @@ import {
 import { escapeHtml } from '../utils/html.js'
 import { t } from '../i18n/index.js'
 
-const xmlParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  removeNSPrefix: true,
-  trimValues: false,
-})
+const xmlParser = createXmlParser()
 
 interface OdsCellStyle {
   bold?: boolean

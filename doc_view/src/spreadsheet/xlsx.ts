@@ -1,4 +1,4 @@
-import { XMLParser } from 'fast-xml-parser'
+import { createXmlParser } from '../utils/xml.js'
 import type { PaginatedDoc } from '../types.js'
 import { paginate } from '../viewer/text/textReader.js'
 import { fmtRows, naturalSort, trimRows } from '../utils/tableFormatter.js'
@@ -20,13 +20,7 @@ import { t } from '../i18n/index.js'
 
 export { SPREADSHEET_LIMITS, type ThemeColors, shiftFormula }
 
-const xmlParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  processEntities: false,
-  removeNSPrefix: true,
-  trimValues: false,
-})
+const xmlParser = createXmlParser({ processEntities: false })
 
 interface ParsedStyle {
   numFmtId: number

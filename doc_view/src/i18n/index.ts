@@ -18,13 +18,17 @@ export function setLanguage(lang: AppLanguage | 'system'): void {
 
 export function detectSystemLanguage(): AppLanguage {
   try {
+    const appLang = inu?.info?.()?.language?.toLowerCase() || ''
+    if (appLang) return appLang.startsWith('ru') ? 'ru' : 'en'
+  } catch { }
+  try {
     const LocaleCls = inu.jvm?.cls?.('java.util.Locale')
     if (LocaleCls) {
       const defaultLocale = LocaleCls.callStatic('getDefault')
       const lang = String(defaultLocale.call('getLanguage') || '').toLowerCase()
       if (lang.startsWith('ru')) return 'ru'
     }
-  } catch {}
+  } catch { }
   return 'en'
 }
 
