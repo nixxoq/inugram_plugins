@@ -1,12 +1,13 @@
 {
   "name": "doc-viewer",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
     "check": "inu check",
     "typecheck": "tsc --noEmit",
     "build": "inu build",
+    "verify": "inu verify dist/doc_viewer.inu.js",
     "push": "inu push",
     "dev": "inu dev",
     "test": "node --experimental-strip-types --import ./tests/register-loader.js --test tests/**/*.test.ts",
@@ -17,8 +18,8 @@
     "marked": "^18.4.1"
   },
   "devDependencies": {
-    "@inugram/cli": "^49.0.0",
-    "@inugram/plugin-types": "^49.0.0",
+    "@inugram/cli": "^63.0.0",
+    "@inugram/plugin-types": "^63.0.0",
     "fflate": "0.8.3",
     "typescript": "5.7.3"
   }

@@ -10,7 +10,7 @@ import { parseEpubDocument } from '../books/epub.js'
 import { parseFb2Xml } from '../books/fb2.js'
 import { parseIpynbText } from './ipynb.js'
 import { buildOdfHtml, parseOdfDocument } from '../office/odf.js'
-import { parsePptxDocument } from '../office/pptx.js'
+import { buildPptxHtml, parsePptxDocument } from '../office/pptx.js'
 import { buildRtfHtml, parseRtfDocument } from '../office/rtf.js'
 import { buildMarkdownHtml, buildSvgHtml } from '../web/render.js'
 import { buildXlsxHtml, parseXlsxDocument } from '../spreadsheet/xlsx.js'
@@ -20,13 +20,16 @@ export async function buildHtmlDocumentAsync(
   filePath: string,
   format: DocumentFormat,
   extension: string,
-  theme: { bg: string; fg: string; alt: string }
+  theme: { bg: string; fg: string; alt: string },
+  mediaDir: string | null = null
 ): Promise<string> {
   switch (format) {
     case 'doc':
       return buildDocHtml(filePath, theme)
     case 'docx':
-      return buildDocxHtml(filePath, theme)
+      return buildDocxHtml(filePath, theme, mediaDir)
+    case 'pptx':
+      return buildPptxHtml(filePath, theme, mediaDir)
     case 'xlsx':
       return buildXlsxHtml(filePath, theme)
     case 'csv':

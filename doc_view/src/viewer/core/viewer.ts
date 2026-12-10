@@ -1,6 +1,7 @@
 import type { DocumentFormat, PaginatedDoc, ActiveContentReport, JsDecision } from '../../types.js'
 import { settings } from '../../settings.js'
 import { loadImageBitmapAsync, type DecodedImage } from '../image/imageLoader.js'
+import { createMediaCacheDir, cleanupMediaCacheDir } from '../../office/mediaCache.js'
 import { openPdfDocument, type PdfDocument } from '../pdf/pdfRenderer.js'
 import { buildDocumentAsync, buildHtmlDocumentAsync } from '../../parsers/dispatcher.js'
 import { inspectActiveContent } from '../../security/activeContentDetector.js'
@@ -135,6 +136,7 @@ export class DocViewer {
   private isJsAllowedForCurrentDoc = false
   private currentActiveContentReport: ActiveContentReport | null = null
   private rawDocumentHtml: string | null = null
+  private mediaCacheDir: string | null = null
   private webView: JavaObject | null = null
 
   private pdfDoc: PdfDocument | null = null
@@ -426,6 +428,11 @@ export class DocViewer {
       this.webView = null
     }
 
+    if (this.mediaCacheDir) {
+      cleanupMediaCacheDir(this.mediaCacheDir)
+      this.mediaCacheDir = null
+    }
+
     if (this.archiveBrowser) {
       this.archiveBrowser.dispose()
       this.archiveBrowser = null
@@ -589,13 +596,21 @@ export class DocViewer {
   private loadWebAsync(): void {
     setTimeout(async () => {
       try {
+        if (this.mediaCacheDir) {
+          cleanupMediaCacheDir(this.mediaCacheDir)
+          this.mediaCacheDir = null
+        }
+        const usesMediaCache = this.format === 'docx' || this.format === 'pptx'
+        const mediaDir = usesMediaCache ? createMediaCacheDir() : null
+        this.mediaCacheDir = mediaDir
+
         const currentTheme = THEMES[this.themeIndex]
         const themeColors = {
           bg: currentTheme.cssBg || '#09090d',
           fg: currentTheme.cssFg || '#e0e0e0',
           alt: currentTheme.cssAlt || '#181820',
         }
-        const rawHtml = await buildHtmlDocumentAsync(this.filePath, this.format, this.fileExtension, themeColors)
+        const rawHtml = await buildHtmlDocumentAsync(this.filePath, this.format, this.fileExtension, themeColors, mediaDir)
         const bundledHtml = this.format === 'web'
           ? await bundleHtmlResources(rawHtml, { filePath: this.filePath, archiveContext: this.archiveContext })
           : rawHtml
@@ -631,7 +646,7 @@ export class DocViewer {
         } else {
           const isSpreadsheet = this.format === 'xlsx' || this.format === 'csv'
             || (this.format === 'odf' && (this.fileExtension === 'ods' || this.fileExtension === 'ots'))
-          this.runOnUiThread(() => this.loadHtmlIntoWebView(rawHtml, isSpreadsheet))
+          this.runOnUiThread(() => this.loadHtmlIntoWebView(rawHtml, isSpreadsheet, mediaDir))
         }
       } catch (err: any) {
         if (this.isClosed) return
@@ -993,10 +1008,10 @@ export class DocViewer {
     this.imageTransform?.displayImage(src, this.imageView!, () => this.viewSize())
   }
 
-  private loadHtmlIntoWebView(html: string, enableJs: boolean): void {
+  private loadHtmlIntoWebView(html: string, enableJs: boolean, mediaDir?: string | null): void {
     if (this.isClosed || !this.webController) return
     this.loadingView?.call('setVisibility', 8)
-    try { this.webController.loadHtml(html, enableJs) } catch (err) { console.error('[DocViewer] loadHtmlIntoWebView error:', err) }
+    try { this.webController.loadHtml(html, enableJs, { mediaDir }) } catch (err) { console.error('[DocViewer] loadHtmlIntoWebView error:', err) }
   }
 
   private showMenu(): void {

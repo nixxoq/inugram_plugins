@@ -1,11 +1,16 @@
-import { createXmlParser, asArray, extractXmlText } from '../utils/xml.js'
+import { createXmlParser, asArray } from '../utils/xml.js'
 import type { PaginatedDoc } from '../types.js'
-import { openZipFile, closeZipFile, readZipEntryText, readZipEntryBase64 } from '../archive/zip/helper.js'
+import { openZipFile, closeZipFile, readZipEntryText } from '../archive/zip/helper.js'
 import { escapeHtml, sanitizeSafeUrl } from '../utils/html.js'
+import { adaptColorForTheme, applyColorTransforms, parseThemeColorScheme } from './colorUtils.js'
+import { extractZipMediaToUrl } from './mediaCache.js'
 import { renderOfficeHtmlShell } from './render.js'
 import { t } from '../i18n/index.js'
 
 const xmlParser = createXmlParser()
+const orderedParser = createXmlParser({ preserveOrder: true })
+
+type OrderedNode = Record<string, any>
 
 interface RunStyle {
   bold?: boolean
@@ -33,44 +38,61 @@ interface ParaStyle {
 }
 
 interface DocxStyles {
-  defaults: {
-    run: RunStyle
-    para: ParaStyle
-  }
+  defaults: { run: RunStyle; para: ParaStyle }
   stylesById: Map<string, { para: ParaStyle; run: RunStyle; basedOn?: string }>
 }
 
-interface NumberingDef {
+interface NumberingLevel {
   format: string
-  bullet?: string
+  lvlText?: string
 }
 
-function parseTwipsToPt(twips: any): number | undefined {
+function parseTwipsToPt(twips: unknown): number | undefined {
   if (twips === undefined || twips === null) return undefined
   const val = parseFloat(String(twips))
   return isNaN(val) ? undefined : Math.round((val / 20.0) * 10) / 10
 }
 
-function parseHalfPtToPt(halfPt: any): number | undefined {
+function parseHalfPtToPt(halfPt: unknown): number | undefined {
   if (halfPt === undefined || halfPt === null) return undefined
   const val = parseFloat(String(halfPt))
   return isNaN(val) ? undefined : Math.round((val / 2.0) * 10) / 10
 }
 
-function parseEmuToPt(emus: any): number | undefined {
+function parseEmuToPt(emus: unknown): number | undefined {
   if (emus === undefined || emus === null) return undefined
   const val = parseFloat(String(emus))
   return isNaN(val) ? undefined : Math.round(val / 12700.0)
 }
 
-function normalizeColor(color: any): string | undefined {
+function normalizeColor(color: unknown): string | undefined {
   if (!color || typeof color !== 'string') return undefined
   const clean = color.trim()
   if (clean === 'auto') return undefined
   return /^[0-9a-fA-F]{6}$/.test(clean) ? `#${clean}` : undefined
 }
 
-function parseRunProperties(rPr: any): RunStyle {
+function resolveDocxColor(colorNode: any, themeColors: Map<string, string>): string | undefined {
+  if (!colorNode || typeof colorNode !== 'object') return undefined
+  const direct = normalizeColor(colorNode['@_val'])
+  if (direct) return direct
+
+  const themeKey = colorNode['@_themeColor']
+  if (!themeKey) return undefined
+  const base = themeColors.get(String(themeKey))
+  if (!base) return undefined
+
+  const tintHex = colorNode['@_themeTint']
+  const shadeHex = colorNode['@_themeShade']
+  if (tintHex || shadeHex) {
+    const tint = tintHex ? (parseInt(String(tintHex), 16) / 255) * 100000 : undefined
+    const shade = shadeHex ? (parseInt(String(shadeHex), 16) / 255) * 100000 : undefined
+    return applyColorTransforms(base, { tint, shade })
+  }
+  return base
+}
+
+function parseRunProperties(rPr: any, themeColors: Map<string, string>): RunStyle {
   if (!rPr || typeof rPr !== 'object') return {}
   const style: RunStyle = {}
 
@@ -91,13 +113,14 @@ function parseRunProperties(rPr: any): RunStyle {
     if (font) style.fontFamily = String(font)
   }
 
-  if (rPr.color?.['@_val']) style.color = normalizeColor(rPr.color['@_val'])
-  if (rPr.highlight?.['@_val'] && rPr.highlight['@_val'] !== 'none') style.highlight = rPr.highlight['@_val']
+  const color = resolveDocxColor(rPr.color, themeColors)
+  if (color) style.color = color
+  if (rPr.highlight?.['@_val'] && rPr.highlight['@_val'] !== 'none') style.highlight = String(rPr.highlight['@_val'])
 
   return style
 }
 
-function parseParaProperties(pPr: any): ParaStyle {
+function parseParaProperties(pPr: any, themeColors: Map<string, string>): ParaStyle {
   if (!pPr || typeof pPr !== 'object') return {}
   const style: ParaStyle = {}
 
@@ -122,16 +145,12 @@ function parseParaProperties(pPr: any): ParaStyle {
     }
   }
 
-  if (pPr.rPr) style.runStyle = parseRunProperties(pPr.rPr)
-
+  if (pPr.rPr) style.runStyle = parseRunProperties(pPr.rPr, themeColors)
   return style
 }
 
-function parseStylesXml(stylesXml: string | null): DocxStyles {
-  const result: DocxStyles = {
-    defaults: { run: {}, para: {} },
-    stylesById: new Map(),
-  }
+function parseStylesXml(stylesXml: string | null, themeColors: Map<string, string>): DocxStyles {
+  const result: DocxStyles = { defaults: { run: {}, para: {} }, stylesById: new Map() }
   if (!stylesXml) return result
 
   try {
@@ -140,17 +159,15 @@ function parseStylesXml(stylesXml: string | null): DocxStyles {
 
     const docDefaults = stylesNode.docDefaults
     if (docDefaults) {
-      if (docDefaults.rPrDefault?.rPr) result.defaults.run = parseRunProperties(docDefaults.rPrDefault.rPr)
-      if (docDefaults.pPrDefault?.pPr) result.defaults.para = parseParaProperties(docDefaults.pPrDefault.pPr)
+      if (docDefaults.rPrDefault?.rPr) result.defaults.run = parseRunProperties(docDefaults.rPrDefault.rPr, themeColors)
+      if (docDefaults.pPrDefault?.pPr) result.defaults.para = parseParaProperties(docDefaults.pPrDefault.pPr, themeColors)
     }
 
-    const rawStyles = asArray(stylesNode.style)
-
-    for (const s of rawStyles) {
+    for (const s of asArray(stylesNode.style)) {
       const id = s['@_styleId']
       if (!id) continue
-      const para = parseParaProperties(s.pPr)
-      const run = parseRunProperties(s.rPr)
+      const para = parseParaProperties(s.pPr, themeColors)
+      const run = parseRunProperties(s.rPr, themeColors)
       const name = String(s.name?.['@_val'] || id).toLowerCase()
       const m = name.match(/heading\s*(\d)/i) || id.match(/heading\s*(\d)/i)
 
@@ -183,47 +200,48 @@ function resolveParaStyle(styleId: string | undefined, styles: DocxStyles): { pa
       Object.assign(runMerged, s.run)
     }
   }
-
   return { para: paraMerged, run: runMerged }
 }
 
 function parseRelationships(relsXml: string | null): Map<string, { target: string; type: string }> {
   const rels = new Map<string, { target: string; type: string }>()
   if (!relsXml) return rels
-
   try {
-    const rawRels = asArray(xmlParser.parse(relsXml)?.Relationships?.Relationship)
-
-    for (const r of rawRels) {
+    const parsed = xmlParser.parse(relsXml)
+    for (const r of asArray(parsed?.Relationships?.Relationship)) {
       const id = r['@_Id']
       const target = r['@_Target']
       if (id && target) rels.set(id, { target, type: r['@_Type'] || '' })
     }
   } catch { }
-
   return rels
 }
 
-function parseNumberingXml(numberingXml: string | null): Map<string, NumberingDef> {
-  const result = new Map<string, NumberingDef>()
+function parseNumberingXml(numberingXml: string | null): Map<string, Map<number, NumberingLevel>> {
+  const result = new Map<string, Map<number, NumberingLevel>>()
   if (!numberingXml) return result
 
   try {
     const parsed = xmlParser.parse(numberingXml)
-    const abstractNums = asArray(parsed?.numbering?.abstractNum)
+    const abstractMap = new Map<string, Map<number, NumberingLevel>>()
 
-    const abstractMap = new Map<string, NumberingDef>()
-    for (const an of abstractNums) {
-      const anId = an['@_abstractNumId']
-      const lvl = asArray(an.lvl)[0]
-      abstractMap.set(anId, { format: lvl?.numFmt?.['@_val'] || 'bullet' })
+    for (const an of asArray(parsed?.numbering?.abstractNum)) {
+      const anId = String(an['@_abstractNumId'] || '')
+      if (!anId) continue
+      const lvlMap = new Map<number, NumberingLevel>()
+      for (const lvl of asArray(an.lvl)) {
+        const ilvl = parseInt(String(lvl['@_ilvl'] ?? '0'), 10) || 0
+        lvlMap.set(ilvl, {
+          format: String(lvl?.numFmt?.['@_val'] || 'bullet'),
+          lvlText: lvl?.lvlText?.['@_val'],
+        })
+      }
+      abstractMap.set(anId, lvlMap)
     }
 
-    const nums = asArray(parsed?.numbering?.num)
-
-    for (const num of nums) {
-      const numId = num['@_numId']
-      const anId = num.abstractNumId?.['@_val']
+    for (const num of asArray(parsed?.numbering?.num)) {
+      const numId = String(num['@_numId'] || '')
+      const anId = String(num.abstractNumId?.['@_val'] || '')
       if (numId && anId && abstractMap.has(anId)) {
         result.set(numId, abstractMap.get(anId)!)
       }
@@ -233,83 +251,205 @@ function parseNumberingXml(numberingXml: string | null): Map<string, NumberingDe
   return result
 }
 
+function getTagName(node: OrderedNode): string | null {
+  for (const k of Object.keys(node)) {
+    if (k !== ':@' && k !== '#text') return k
+  }
+  return null
+}
+
+function findChild(children: OrderedNode[], tag: string): OrderedNode | null {
+  for (const c of children) {
+    if (tag in c) return c
+  }
+  return null
+}
+
+function orderedToPlainObject(node: OrderedNode | undefined): any {
+  if (!node || typeof node !== 'object') return undefined
+  const tag = getTagName(node)
+  if (!tag) return node['#text'] !== undefined ? { '#text': node['#text'] } : undefined
+
+  const out: Record<string, any> = {}
+  if (node[':@']) Object.assign(out, node[':@'])
+
+  const children: OrderedNode[] = Array.isArray(node[tag]) ? node[tag] : []
+  for (const child of children) {
+    if ('#text' in child) {
+      out['#text'] = (out['#text'] ?? '') + String(child['#text'])
+      continue
+    }
+    const cTag = getTagName(child)
+    if (!cTag) continue
+    const val = orderedToPlainObject(child)
+    if (cTag in out) {
+      if (Array.isArray(out[cTag])) out[cTag].push(val)
+      else out[cTag] = [out[cTag], val]
+    } else {
+      out[cTag] = val
+    }
+  }
+  return out
+}
+
+function findOrderedByTag(nodes: OrderedNode[], tag: string): OrderedNode | null {
+  for (const n of nodes) {
+    if (tag in n) return n
+    const key = getTagName(n)
+    if (key && Array.isArray(n[key])) {
+      const hit = findOrderedByTag(n[key], tag)
+      if (hit) return hit
+    }
+  }
+  return null
+}
+
+function toRoman(n: number): string {
+  const vals = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+  const syms = ['M', 'CM', 'D', 'CD', 'C', 'XC', 'L', 'XL', 'X', 'IX', 'V', 'IV', 'I']
+  let res = ''
+  let rem = Math.max(1, n)
+  for (let i = 0; i < vals.length; i++) {
+    while (rem >= vals[i]) {
+      res += syms[i]
+      rem -= vals[i]
+    }
+  }
+  return res
+}
+
+function formatListMarker(format: string, count: number): string {
+  if (format === 'decimal') return `${count}. `
+  if (format === 'lowerLetter') return `${String.fromCharCode(97 + ((count - 1) % 26))}. `
+  if (format === 'upperLetter') return `${String.fromCharCode(65 + ((count - 1) % 26))}. `
+  if (format === 'lowerRoman') return `${toRoman(count).toLowerCase()}. `
+  if (format === 'upperRoman') return `${toRoman(count)}. `
+  return '• '
+}
+
 export class DocxHtmlConverter {
   private filePath: string
   private zip: JavaObject | null
+  private theme: { bg: string; fg: string; alt: string }
+  private mediaDir: string | null
+  private themeColors: Map<string, string>
   private styles: DocxStyles
   private rels: Map<string, { target: string; type: string }>
-  private numbering: Map<string, NumberingDef>
+  private numbering: Map<string, Map<number, NumberingLevel>>
   private listCounters = new Map<string, number>()
 
-  constructor(filePath: string) {
+  constructor(
+    filePath: string,
+    theme: { bg: string; fg: string; alt: string } = { bg: '#ffffff', fg: '#000000', alt: '#eeeeee' },
+    mediaDir: string | null = null
+  ) {
     this.filePath = filePath
+    this.theme = theme
+    this.mediaDir = mediaDir
     this.zip = openZipFile(filePath)
     const src = this.zip || filePath
-    this.styles = parseStylesXml(readZipEntryText(src, 'word/styles.xml'))
+    this.themeColors = parseThemeColorScheme(readZipEntryText(src, 'word/theme/theme1.xml'))
+    this.styles = parseStylesXml(readZipEntryText(src, 'word/styles.xml'), this.themeColors)
     this.rels = parseRelationships(readZipEntryText(src, 'word/_rels/document.xml.rels'))
     this.numbering = parseNumberingXml(readZipEntryText(src, 'word/numbering.xml'))
   }
 
   public convert(): string {
     try {
-      const documentXml = readZipEntryText(this.zip || this.filePath, 'word/document.xml')
+      const src = this.zip || this.filePath
+      const documentXml = readZipEntryText(src, 'word/document.xml')
       if (!documentXml) throw new Error(t('office.docxNotFound'))
 
-      const body = xmlParser.parse(documentXml)?.document?.body
-      if (!body) return `<div class="docx-empty">${t('office.emptyDoc')}</div>`
+      const docNodes = orderedParser.parse(documentXml) as OrderedNode[]
+      const docEl = findChild(docNodes, 'document')
+      const bodyEl = docEl ? findChild(docEl.document || [], 'body') : null
+      if (!bodyEl || !Array.isArray(bodyEl.body)) {
+        return `<div class="docx-empty">${t('office.emptyDoc')}</div>`
+      }
 
-      return this.parseBodyNodes(body)
+      const bodyHtml = this.parseOrderedBlocks(bodyEl.body)
+      const footerHtml = this.renderFooters(src)
+      return footerHtml ? `${bodyHtml}\n${footerHtml}` : bodyHtml
     } finally {
       closeZipFile(this.zip)
       this.zip = null
     }
   }
 
-  private parseBodyNodes(node: any): string {
-    const htmlChunks: string[] = []
-    if (!node || typeof node !== 'object') return ''
+  private renderFooters(src: string | JavaObject): string {
+    const parts: string[] = []
+    for (const rel of this.rels.values()) {
+      if (!rel.type.toLowerCase().includes('footer')) continue
+      let target = rel.target.replace(/^\//, '')
+      if (!target.startsWith('word/')) target = `word/${target}`
+      const ftrXml = readZipEntryText(src, target)
+      if (!ftrXml) continue
+      const ftrNodes = orderedParser.parse(ftrXml) as OrderedNode[]
+      const ftrEl = findChild(ftrNodes, 'ftr')
+      if (!ftrEl || !Array.isArray(ftrEl.ftr)) continue
+      const rendered = this.parseOrderedBlocks(ftrEl.ftr).replace(/<p class="docx-p docx-empty-p"><\/p>/g, '').trim()
+      if (rendered) parts.push(rendered)
+    }
+    return parts.length > 0 ? `<footer class="docx-footer">${parts.join('\n')}</footer>` : ''
+  }
 
-    for (const [key, val] of Object.entries(node)) {
-      if (key.startsWith('@_')) continue
-
-      if (key === 'p') {
-        const list = Array.isArray(val) ? val : [val]
-        for (const p of list) htmlChunks.push(this.renderParagraph(p))
-      } else if (key === 'tbl') {
-        const list = Array.isArray(val) ? val : [val]
-        for (const tbl of list) htmlChunks.push(this.renderTable(tbl))
-      } else if (key === 'sdt') {
-        const list = Array.isArray(val) ? val : [val]
-        for (const sdt of list) {
-          const content = (sdt as any)?.sdtContent
-          if (content) htmlChunks.push(this.parseBodyNodes(content))
+  private parseOrderedBlocks(nodes: OrderedNode[]): string {
+    const chunks: string[] = []
+    for (const node of nodes) {
+      const tag = getTagName(node)
+      if (!tag) continue
+      const children: OrderedNode[] = Array.isArray(node[tag]) ? node[tag] : []
+      if (tag === 'p') {
+        chunks.push(this.renderParagraph(children))
+      } else if (tag === 'tbl') {
+        chunks.push(this.renderTable(children))
+      } else if (tag === 'sdt') {
+        const sdtContent = findChild(children, 'sdtContent')
+        if (sdtContent && Array.isArray(sdtContent.sdtContent)) {
+          chunks.push(this.parseOrderedBlocks(sdtContent.sdtContent))
         }
       }
     }
-
-    return htmlChunks.join('\n')
+    return chunks.join('\n')
   }
 
-  private renderParagraph(p: any): string {
-    const pPr = p?.pPr || {}
+  private renderParagraph(children: OrderedNode[]): string {
+    const pPrNode = findChild(children, 'pPr')
+    const pPr = pPrNode ? orderedToPlainObject(pPrNode) || {} : {}
     const resolved = resolveParaStyle(pPr.pStyle?.['@_val'], this.styles)
-    const effectivePara: ParaStyle = { ...resolved.para, ...parseParaProperties(pPr) }
+    const effectivePara: ParaStyle = { ...resolved.para, ...parseParaProperties(pPr, this.themeColors) }
+    const baseRunStyle: RunStyle = { ...resolved.run, ...effectivePara.runStyle }
 
     const numPr = pPr.numPr
     let listPrefix = ''
+    let extraIndentPt = 0
     if (numPr) {
       const numId = String(numPr.numId?.['@_val'] || '')
-      const numDef = this.numbering.get(numId)
-      if (numDef && numDef.format === 'decimal') {
-        const count = (this.listCounters.get(numId) || 0) + 1
-        this.listCounters.set(numId, count)
-        listPrefix = `<span class="docx-num">${count}. </span>`
-      } else {
+      const ilvl = parseInt(String(numPr.ilvl?.['@_val'] ?? '0'), 10) || 0
+      const lvlDef = this.numbering.get(numId)?.get(ilvl)
+      const fmt = lvlDef?.format || 'bullet'
+
+      if (ilvl > 0 && effectivePara.leftIndentPt === undefined) {
+        extraIndentPt = ilvl * 16
+      }
+
+      if (fmt === 'bullet') {
         listPrefix = `<span class="docx-bullet">• </span>`
+      } else {
+        const counterKey = `${numId}:${ilvl}`
+        const count = (this.listCounters.get(counterKey) || 0) + 1
+        this.listCounters.set(counterKey, count)
+        for (const k of this.listCounters.keys()) {
+          if (k.startsWith(`${numId}:`)) {
+            const subLvl = parseInt(k.split(':')[1], 10)
+            if (subLvl > ilvl) this.listCounters.delete(k)
+          }
+        }
+        listPrefix = `<span class="docx-num">${escapeHtml(formatListMarker(fmt, count))}</span>`
       }
     }
 
-    const runsHtml = this.renderRuns(p, resolved.run)
+    const runsHtml = this.renderInlineChildren(children, baseRunStyle)
     if (!runsHtml.trim() && !listPrefix) {
       return '<p class="docx-p docx-empty-p"></p>'
     }
@@ -319,9 +459,8 @@ export class DocxHtmlConverter {
     if (effectivePara.firstLineIndentPt !== undefined && effectivePara.firstLineIndentPt > 0) {
       cssStyles.push(`text-indent: ${effectivePara.firstLineIndentPt}pt`)
     }
-    if (effectivePara.leftIndentPt !== undefined && effectivePara.leftIndentPt > 0) {
-      cssStyles.push(`margin-left: ${effectivePara.leftIndentPt}pt`)
-    }
+    const leftIndent = (effectivePara.leftIndentPt ?? 0) + extraIndentPt
+    if (leftIndent > 0) cssStyles.push(`margin-left: ${leftIndent}pt`)
     if (effectivePara.rightIndentPt !== undefined && effectivePara.rightIndentPt > 0) {
       cssStyles.push(`margin-right: ${effectivePara.rightIndentPt}pt`)
     }
@@ -340,61 +479,56 @@ export class DocxHtmlConverter {
     return `<${tag} class="docx-p"${styleAttr}>${listPrefix}${runsHtml}</${tag}>`
   }
 
-  private renderRuns(p: any, baseRunStyle: RunStyle): string {
+  private renderInlineChildren(children: OrderedNode[], baseRunStyle: RunStyle): string {
     const parts: string[] = []
-    const walk = (n: any) => {
-      if (!n || typeof n !== 'object') return
+    for (const child of children) {
+      const tag = getTagName(child)
+      if (!tag || tag === 'pPr') continue
+      const sub: OrderedNode[] = Array.isArray(child[tag]) ? child[tag] : []
 
-      for (const [k, v] of Object.entries(n)) {
-        if (k.startsWith('@_')) continue
-
-        if (k === 'r') {
-          const rList = Array.isArray(v) ? v : [v]
-          for (const r of rList) parts.push(this.renderSingleRun(r, baseRunStyle))
-        } else if (k === 'hyperlink') {
-          const hList = Array.isArray(v) ? v : [v]
-          for (const h of hList) {
-            const rId = h['@_id']
-            const rel = rId ? this.rels.get(rId) : null
-            const url = rel ? sanitizeSafeUrl(rel.target) : '#'
-            parts.push(`<a href="${url}" class="docx-link" target="_blank">${this.renderRuns(h, baseRunStyle)}</a>`)
-          }
-        } else if (k === 'drawing' || k === 'pict') {
-          parts.push(this.renderDrawing(v))
-        } else if (Array.isArray(v)) {
-          for (const item of v) walk(item)
-        } else if (typeof v === 'object' && k !== 'pPr') {
-          walk(v)
-        }
+      if (tag === 'r') {
+        parts.push(this.renderSingleRun(sub, baseRunStyle))
+      } else if (tag === 'hyperlink') {
+        const rId = child[':@']?.['@_id']
+        const rel = rId ? this.rels.get(rId) : null
+        const url = rel ? sanitizeSafeUrl(rel.target) : '#'
+        const inner = this.renderInlineChildren(sub, baseRunStyle)
+        if (url === '#') parts.push(inner)
+        else parts.push(`<a href="${url}" class="docx-link" target="_blank">${inner}</a>`)
+      } else if (tag === 'drawing' || tag === 'pict') {
+        parts.push(this.renderDrawing(sub))
+      } else if (tag === 'ins' || tag === 'smartTag' || tag === 'sdt' || tag === 'sdtContent') {
+        parts.push(this.renderInlineChildren(sub, baseRunStyle))
       }
     }
-
-    walk(p)
     return parts.join('')
   }
 
-  private renderSingleRun(r: any, baseRunStyle: RunStyle): string {
-    const effective: RunStyle = { ...baseRunStyle, ...parseRunProperties(r.rPr) }
-    const textPieces: string[] = []
+  private renderSingleRun(children: OrderedNode[], baseRunStyle: RunStyle): string {
+    const rPrNode = findChild(children, 'rPr')
+    const rPr = rPrNode ? orderedToPlainObject(rPrNode) : undefined
+    const effective: RunStyle = { ...baseRunStyle, ...parseRunProperties(rPr, this.themeColors) }
+    const pieces: string[] = []
 
-    for (const [k, v] of Object.entries(r)) {
-      if (k.startsWith('@_') || k === 'rPr') continue
-      if (k === 't') {
-        if (Array.isArray(v)) {
-          for (const item of v) textPieces.push(escapeHtml(this.extractRawText(item)))
-        } else {
-          textPieces.push(escapeHtml(this.extractRawText(v)))
+    for (const child of children) {
+      const tag = getTagName(child)
+      if (!tag || tag === 'rPr') continue
+      const sub: OrderedNode[] = Array.isArray(child[tag]) ? child[tag] : []
+
+      if (tag === 't') {
+        for (const tNode of sub) {
+          if ('#text' in tNode) pieces.push(escapeHtml(String(tNode['#text'])))
         }
-      } else if (k === 'tab') {
-        textPieces.push('<span class="docx-tab">&emsp;</span>')
-      } else if (k === 'br' || k === 'cr') {
-        textPieces.push('<br>')
-      } else if (k === 'drawing' || k === 'pict') {
-        textPieces.push(this.renderDrawing(v))
+      } else if (tag === 'tab') {
+        pieces.push('<span class="docx-tab">&emsp;</span>')
+      } else if (tag === 'br' || tag === 'cr') {
+        pieces.push('<br>')
+      } else if (tag === 'drawing' || tag === 'pict') {
+        pieces.push(this.renderDrawing(sub))
       }
     }
 
-    let text = textPieces.join('')
+    let text = pieces.join('')
     if (!text) return ''
 
     if (effective.bold) text = `<strong>${text}</strong>`
@@ -407,16 +541,18 @@ export class DocxHtmlConverter {
     const cssStyles: string[] = []
     if (effective.fontSizePt !== undefined) cssStyles.push(`font-size: ${effective.fontSizePt}pt`)
     if (effective.fontFamily) cssStyles.push(`font-family: '${effective.fontFamily}', serif`)
-    if (effective.color) cssStyles.push(`color: ${effective.color}`)
+
+    const adaptedColor = adaptColorForTheme(effective.color, this.theme.bg)
+    if (adaptedColor) cssStyles.push(`color: ${adaptedColor}`)
     if (effective.highlight) cssStyles.push(`background-color: ${effective.highlight}`)
 
     return cssStyles.length > 0 ? `<span style="${cssStyles.join('; ')}">${text}</span>` : text
   }
 
-  private renderDrawing(drawing: any): string {
+  private renderDrawing(nodes: OrderedNode[]): string {
     try {
-      const blip = this.findFirstByTag(drawing, 'blip')
-      const embedId = blip?.['@_embed'] || blip?.['@_link']
+      const blip = findOrderedByTag(nodes, 'blip')
+      const embedId = blip?.[':@']?.['@_embed'] || blip?.[':@']?.['@_link']
       if (!embedId) return ''
 
       const rel = this.rels.get(embedId)
@@ -425,48 +561,43 @@ export class DocxHtmlConverter {
       let targetPath = rel.target.replace(/^\//, '')
       if (!targetPath.startsWith('word/')) targetPath = `word/${targetPath}`
 
-      const base64Data = readZipEntryBase64(this.zip || this.filePath, targetPath)
-      if (!base64Data) return ''
+      const mediaUrl = extractZipMediaToUrl(this.zip || this.filePath, targetPath, this.mediaDir)
+      if (!mediaUrl) return ''
 
-      const lower = targetPath.toLowerCase()
-      let mime = 'image/png'
-      if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) mime = 'image/jpeg'
-      else if (lower.endsWith('.gif')) mime = 'image/gif'
-      else if (lower.endsWith('.webp')) mime = 'image/webp'
-      else if (lower.endsWith('.svg')) mime = 'image/svg+xml'
-
-      const extent = this.findFirstByTag(drawing, 'extent')
+      const extent = findOrderedByTag(nodes, 'extent')
       let sizeStyles = 'max-width: 100%; height: auto;'
-      if (extent) {
-        const widthPt = parseEmuToPt(extent['@_cx'])
+      if (extent?.[':@']) {
+        const widthPt = parseEmuToPt(extent[':@']['@_cx'])
         if (widthPt && widthPt > 10) {
           sizeStyles = `max-width: 100%; width: ${Math.min(widthPt, 600)}pt; height: auto;`
         }
       }
 
-      return `<img src="data:${mime};base64,${base64Data}" style="${sizeStyles} display: inline-block; vertical-align: middle; margin: 4px 0;" alt="" />`
+      return `<img src="${escapeHtml(mediaUrl)}" style="${sizeStyles} display: inline-block; vertical-align: middle; margin: 4px 0;" alt="" />`
     } catch {
       return ''
     }
   }
 
-  private renderTable(tbl: any): string {
+  private renderTable(children: OrderedNode[]): string {
     const rowsHtml: string[] = []
-    const trList = Array.isArray(tbl.tr) ? tbl.tr : tbl.tr ? [tbl.tr] : []
-
-    for (const tr of trList) {
+    for (const child of children) {
+      if (!('tr' in child)) continue
+      const trChildren: OrderedNode[] = Array.isArray(child.tr) ? child.tr : []
       const cellsHtml: string[] = []
-      const tcList = Array.isArray(tr.tc) ? tr.tc : tr.tc ? [tr.tc] : []
 
-      for (const tc of tcList) {
-        const tcPr = tc.tcPr || {}
-        const cellAttrs: string[] = []
-        const cellStyles: string[] = ['padding: 6px 10px', 'border: 1px solid currentColor']
-
-        if (tcPr.gridSpan?.['@_val']) cellAttrs.push(`colspan="${tcPr.gridSpan['@_val']}"`)
+      for (const tcNode of trChildren) {
+        if (!('tc' in tcNode)) continue
+        const tcChildren: OrderedNode[] = Array.isArray(tcNode.tc) ? tcNode.tc : []
+        const tcPrNode = findChild(tcChildren, 'tcPr')
+        const tcPr = tcPrNode ? orderedToPlainObject(tcPrNode) || {} : {}
 
         const vMerge = tcPr.vMerge
         if (vMerge && (!vMerge['@_val'] || vMerge['@_val'] === 'continue')) continue
+
+        const cellAttrs: string[] = []
+        const cellStyles: string[] = ['padding: 6px 10px', 'border: 1px solid currentColor']
+        if (tcPr.gridSpan?.['@_val']) cellAttrs.push(`colspan="${tcPr.gridSpan['@_val']}"`)
 
         const color = normalizeColor(tcPr.shd?.['@_fill'])
         if (color) cellStyles.push(`background-color: ${color}`)
@@ -474,7 +605,7 @@ export class DocxHtmlConverter {
 
         const styleStr = cellStyles.length > 0 ? ` style="${cellStyles.join('; ')}"` : ''
         const attrStr = cellAttrs.length > 0 ? ' ' + cellAttrs.join(' ') : ''
-        cellsHtml.push(`<td${attrStr}${styleStr}>${this.parseBodyNodes(tc)}</td>`)
+        cellsHtml.push(`<td${attrStr}${styleStr}>${this.parseOrderedBlocks(tcChildren)}</td>`)
       }
 
       if (cellsHtml.length > 0) rowsHtml.push(`<tr>\n${cellsHtml.join('\n')}\n</tr>`)
@@ -482,31 +613,14 @@ export class DocxHtmlConverter {
 
     return `<div class="docx-table-wrap"><table class="docx-table" style="border-collapse: collapse; width: 100%; margin: 12px 0;">\n<tbody>\n${rowsHtml.join('\n')}\n</tbody>\n</table></div>`
   }
-
-  private extractRawText(node: any): string {
-    return extractXmlText(node)
-  }
-
-  private findFirstByTag(obj: any, tag: string): any {
-    if (!obj || typeof obj !== 'object') return null
-    if (obj[tag]) return obj[tag]
-    for (const v of Object.values(obj)) {
-      if (Array.isArray(v)) {
-        for (const item of v) {
-          const res = this.findFirstByTag(item, tag)
-          if (res) return res
-        }
-      } else if (typeof v === 'object') {
-        const res = this.findFirstByTag(v, tag)
-        if (res) return res
-      }
-    }
-    return null
-  }
 }
 
-export function buildDocxHtml(filePath: string, theme: { bg: string; fg: string; alt: string }): string {
-  const bodyContent = new DocxHtmlConverter(filePath).convert()
+export function buildDocxHtml(
+  filePath: string,
+  theme: { bg: string; fg: string; alt: string },
+  mediaDir: string | null = null
+): string {
+  const bodyContent = new DocxHtmlConverter(filePath, theme, mediaDir).convert()
   const extraCss = `
 .docx-p { margin: 0 0 4pt 0; }
 .docx-empty-p { min-height: 14pt; }
@@ -519,6 +633,7 @@ a.docx-link { color: #4da3ff; text-decoration: underline; }
 .docx-table-wrap { overflow-x: auto; margin: 8pt 0; }
 table.docx-table { border-collapse: collapse; width: 100%; }
 table.docx-table td, table.docx-table th { border: 1px solid ${theme.alt}; padding: 6px 10px; }
+.docx-footer { margin-top: 24pt; padding-top: 8pt; border-top: 1px solid ${theme.alt}; opacity: 0.7; font-size: 10pt; }
 `
 
   return renderOfficeHtmlShell({

@@ -3,6 +3,7 @@ import type { TranslationDictionary } from './types.js'
 export const ruDict: TranslationDictionary = {
   common: {
     ok: 'ОК',
+    open: 'Открыть',
     cancel: 'Отмена',
     close: 'Закрыть',
     copied: 'Скопировано',
@@ -95,6 +96,8 @@ export const ruDict: TranslationDictionary = {
     jsAlertTitle: 'Оповещение JavaScript',
     jsConfirmTitle: 'Подтверждение JavaScript',
     jsPromptTitle: 'Ввод JavaScript',
+    externalLinkTitle: 'Открыть внешнюю ссылку?',
+    externalLinkMessage: 'Вы собираетесь открыть внешнюю ссылку:\n\n{url}',
   },
   spreadsheet: {
     empty: '(таблица пуста)',
@@ -109,6 +112,7 @@ export const ruDict: TranslationDictionary = {
     emptyPresentation: '(Презентация пуста)',
     noText: '(Нет текста)',
     slideHeader: '── Слайд {index} ──',
+    slideLabel: 'Слайд {index} / {total}',
     docxNotFound: 'Не удалось найти word/document.xml в архиве DOCX',
     odfContentNotFound: 'Не удалось найти content.xml в архиве ODF',
   },
