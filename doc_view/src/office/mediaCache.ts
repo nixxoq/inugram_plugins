@@ -198,16 +198,21 @@ export function extractZipMediaToUrl(
     if (!is) return null
 
     fos = new (inu.jvm.cls('java.io.FileOutputStream'))(rawFile)
-    const ArrayCls = inu.jvm.cls('java.lang.reflect.Array')
-    const buf = ArrayCls.callStatic('newInstance', inu.jvm.cls('java.lang.Byte').getStaticField('TYPE'), 16384) as JavaObject
+    const inCh = inu.jvm.cls('java.nio.channels.Channels').callStatic('newChannel', is) as JavaObject
+    const outCh = fos.call('getChannel') as JavaObject
+    const bb = inu.jvm.cls('java.nio.ByteBuffer').callStatic('allocate', 32768) as JavaObject
 
     let total = 0
     while (true) {
-      const n = Number(is.call('read', buf, 0, 16384))
+      bb.call('clear')
+      const n = Number(inCh.call('read', bb))
       if (n <= 0) break
       total += n
       if (total > 25 * 1024 * 1024) return null
-      fos.call('write', buf, 0, n)
+      bb.call('flip')
+      while (Boolean(bb.call('hasRemaining'))) {
+        outCh.call('write', bb)
+      }
     }
     fos.call('close')
     fos = null

@@ -10,6 +10,18 @@ import { t } from '../i18n/index.js'
 const xmlParser = createXmlParser({ processEntities: false })
 const orderedParser = createXmlParser({ preserveOrder: true, processEntities: false })
 
+function decodeXmlEntities(text: string): string {
+  if (!text.includes('&')) return text
+  return text
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(parseInt(n, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
 type OrderedNode = Record<string, any>
 type SlideRelMap = Map<string, { target: string; type: string; targetMode: string }>
 
@@ -269,7 +281,9 @@ function renderTextBody(txBodyNode: OrderedNode, ctx: PptxContext, rels: SlideRe
         const rPrNode = findChild(rChildren, 'rPr')
         const rPr = rPrNode ? orderedToPlain(rPrNode) || {} : {}
         const tNode = findChild(rChildren, 't')
-        const rawText = tNode ? asArray<OrderedNode>(tNode.t).map((n) => ('#text' in n ? String(n['#text']) : '')).join('') : ''
+        const rawText = tNode
+          ? decodeXmlEntities(asArray<OrderedNode>(tNode.t).map((n) => ('#text' in n ? String(n['#text']) : '')).join(''))
+          : ''
         if (!rawText) continue
 
         const szPt = rPr['@_sz'] ? parseFloat(String(rPr['@_sz'])) / 100 : 18

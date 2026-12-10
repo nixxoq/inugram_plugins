@@ -505,18 +505,22 @@ export function readZipEntryBase64(
     is = zip.call('getInputStream', entry) as JavaObject
     if (!is) return null
 
-    const ArrayCls = inu.jvm.cls('java.lang.reflect.Array')
-    const byteType = inu.jvm.cls('java.lang.Byte').getStaticField('TYPE')
     const baos = new (inu.jvm.cls('java.io.ByteArrayOutputStream'))()
-    const buf = ArrayCls.callStatic('newInstance', byteType, 16384) as JavaObject
+    const inCh = inu.jvm.cls('java.nio.channels.Channels').callStatic('newChannel', is) as JavaObject
+    const outCh = inu.jvm.cls('java.nio.channels.Channels').callStatic('newChannel', baos) as JavaObject
+    const bb = inu.jvm.cls('java.nio.ByteBuffer').callStatic('allocate', 32768) as JavaObject
 
     let total = 0
     while (true) {
-      const count = Number(is.call('read', buf, 0, 16384))
+      bb.call('clear')
+      const count = Number(inCh.call('read', bb))
       if (count <= 0) break
       total += count
       if (total > maxBytes) return null
-      baos.call('write', buf, 0, count)
+      bb.call('flip')
+      while (Boolean(bb.call('hasRemaining'))) {
+        outCh.call('write', bb)
+      }
     }
 
     const Base64Cls = inu.jvm.cls('android.util.Base64')
